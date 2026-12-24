@@ -1,9 +1,17 @@
 import AppKit
+import GitManagerCore
 import SwiftUI
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    // Closing the last window keeps the app in the menu bar; quitting ends everything.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
+
+    func applicationWillTerminate(_ notification: Notification) {
+        // Background SSH masters and in-flight commands would otherwise outlive the
+        // app, and macOS then shows it as running in the background.
+        AppShutdown.stopChildProcesses()
+    }
 }
 
 @MainActor
@@ -43,8 +51,39 @@ enum AppWindows {
         }
     }
 
-    private static func fail(_ reason: String) -> Never {
-        print("WINDOW LIFECYCLE FAILED: \(reason)")
+    private static var quitTestStarted = false
+
+    // Opt-in check that the main menu's Command-Q item ends the process rather
+    // than leaving it running in the background.
+    static func startQuitTest() {
+        guard ProcessInfo.processInfo.environment["GIT_MANAGER_QUIT_TEST"] == "1",
+              !quitTestStarted else { return }
+        quitTestStarted = true
+        Task {
+            let delay = Double(ProcessInfo.processInfo.environment["GIT_MANAGER_QUIT_TEST_DELAY"] ?? "") ?? 0.8
+            try? await Task.sleep(for: .seconds(delay))
+            guard let quitItem = findQuitItem(in: NSApp.mainMenu) else {
+                fail("Main menu has no Command-Q item", test: "QUIT TEST")
+            }
+            print("QUIT TEST: invoking \"\(quitItem.title)\"")
+            NSApp.sendAction(quitItem.action!, to: quitItem.target, from: quitItem)
+            try? await Task.sleep(for: .seconds(3))
+            fail("Process still running 3 seconds after Command-Q", test: "QUIT TEST")
+        }
+    }
+
+    private static func findQuitItem(in menu: NSMenu?) -> NSMenuItem? {
+        for item in menu?.items ?? [] {
+            if item.keyEquivalent == "q", item.keyEquivalentModifierMask == .command, item.action != nil {
+                return item
+            }
+            if let found = findQuitItem(in: item.submenu) { return found }
+        }
+        return nil
+    }
+
+    private static func fail(_ reason: String, test: String = "WINDOW LIFECYCLE") -> Never {
+        print("\(test) FAILED: \(reason)")
         exit(1)
     }
     #endif

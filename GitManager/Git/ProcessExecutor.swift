@@ -1,5 +1,6 @@
 import Foundation
 import Darwin
+import Synchronization
 
 struct CommandInvocation: Equatable, Sendable {
     let executable: String
@@ -134,6 +135,16 @@ struct ProcessExecutor: Sendable {
     let environment: [String: String]
     private static let executionQueue = DispatchQueue(label: "com.alldeploy.gitmanager.processes", qos: .utility, attributes: .concurrent)
     private static let limiter = WorkLimiter(limit: 6)
+    // Process groups whose leader is spawned and not yet reaped. Spawning, reaping
+    // and removal happen under the same lock as shutdown signalling, so a group ID
+    // is never signalled after its leader could have been reused, and no command
+    // can start once the app has begun quitting.
+    private struct ActiveGroups {
+        var groups: Set<pid_t> = []
+        var shuttingDown = false
+    }
+    private static let active = Mutex(ActiveGroups())
+    static let shutdownMessage = "Git Manager is quitting."
 
     init(environment: [String: String] = ProcessExecutor.userEnvironment) {
         self.environment = environment
@@ -207,13 +218,21 @@ struct ProcessExecutor: Sendable {
         }
 
         var pid: pid_t = 0
-        code = withCStringArray([command.executable] + command.arguments) { argv in
-            withCStringArray(environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }) { envp in
-                command.executable.withCString {
-                    posix_spawn(&pid, $0, &actions, &attributes, argv, envp)
+        let argumentValues = [command.executable] + command.arguments
+        let environmentValues = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
+        let started: Bool = active.withLock { state in
+            guard !state.shuttingDown else { return false }
+            code = withCStringArray(argumentValues) { argv in
+                withCStringArray(environmentValues) { envp in
+                    command.executable.withCString {
+                        posix_spawn(&pid, $0, &actions, &attributes, argv, envp)
+                    }
                 }
             }
+            if code == 0 { state.groups.insert(pid) }
+            return true
         }
+        guard started else { return CommandResult(stdout: "", stderr: shutdownMessage, exitCode: -1) }
         guard code == 0 else { return spawnFailure(code) }
         // The parent must close its write ends so normal child exit produces EOF.
         try? capture.stdout.fileHandleForWriting.close()
@@ -226,10 +245,14 @@ struct ProcessExecutor: Sendable {
         var status: Int32 = 0
         var timedOut = false
         while true {
-            let waited = waitpid(pid, &status, WNOHANG)
-            if waited == pid { break }
-            if waited == -1 && errno != EINTR {
+            let (waited, failure) = active.withLock { state in
+                let waited = waitpid(pid, &status, WNOHANG)
                 let failure = errno
+                if waited == pid || (waited == -1 && failure != EINTR) { state.groups.remove(pid) }
+                return (waited, failure)
+            }
+            if waited == pid { break }
+            if waited == -1 && failure != EINTR {
                 capture.finishAndWait(for: drains)
                 return spawnFailure(failure)
             }
@@ -242,6 +265,7 @@ struct ProcessExecutor: Sendable {
                 while DispatchTime.now() < grace { _ = poll(nil, 0, 10) }
                 // Always kill the group, even if its leader exited on SIGTERM.
                 kill(-pid, SIGKILL)
+                active.withLock { _ = $0.groups.remove(pid) }
                 while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
                 break
             }
@@ -252,6 +276,30 @@ struct ProcessExecutor: Sendable {
         let signal = status & 0x7f
         let exitCode = signal == 0 ? (status >> 8) & 0xff : signal
         return CommandResult(stdout: stdout, stderr: stderr, exitCode: exitCode, timedOut: timedOut, truncated: capture.wasTruncated)
+    }
+
+    /// Used when the app quits: refuses every later command and sends SIGTERM to
+    /// every running command's process group, so no Git or SSH child outlives the
+    /// app. Each interrupted run then returns normally.
+    static func beginShutdown() {
+        active.withLock { state in
+            state.shuttingDown = true
+            for group in state.groups { kill(-group, SIGTERM) }
+        }
+    }
+
+    /// Sends SIGKILL to every process group still running; the last step of quitting.
+    static func killRemainingCommands() {
+        active.withLock { state in
+            for group in state.groups { kill(-group, SIGKILL) }
+        }
+    }
+
+    static var runningCommandCount: Int { active.withLock { $0.groups.count } }
+
+    /// Lets commands run again after `beginShutdown`, for tests only.
+    static func endShutdownForTesting() {
+        active.withLock { $0.shuttingDown = false }
     }
 
     private static func spawnFailure(_ code: Int32) -> CommandResult {
