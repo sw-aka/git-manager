@@ -1,0 +1,4 @@
+# Public values of the release signing keys. A release is refused unless it is
+# signed with exactly these. They are created together with the keys.
+SIGNING_CERTIFICATE_SHA256=
+UPDATE_PUBLIC_KEY=

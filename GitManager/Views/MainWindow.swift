@@ -130,6 +130,7 @@ struct MainWindow: View {
         .onAppear {
             #if DEBUG
             AppWindows.startLifecycleTest(using: openWindow)
+            AppWindows.startQuitTest()
             #endif
         }
         .sheet(isPresented: $transferringSetup) { ConfigurationTransferView(model: model) }

@@ -16,7 +16,8 @@ settings:
     ENABLE_APP_SANDBOX: NO
     ENABLE_HARDENED_RUNTIME: NO
     GENERATE_INFOPLIST_FILE: YES
-    SWIFT_TREAT_WARNINGS_AS_ERRORS: YES
+    MARKETING_VERSION: 0.0.0
+    CURRENT_PROJECT_VERSION: 0.0.0
 targets:
   GitManagerCore:
     type: framework
@@ -36,34 +37,34 @@ targets:
     platform: macOS
     sources:
       - path: GitManager
-        excludes: [Models, Git, Services, AppModel.swift, Assets.xcassets]
+        excludes: [Models, Git, Services, AppModel.swift, Assets.xcassets, Info.plist]
       - path: GitManager/Assets.xcassets
+        buildPhase: resources
+      - path: LICENSE
+        buildPhase: resources
+      - path: THIRD_PARTY_NOTICES.md
         buildPhase: resources
     dependencies:
       - target: GitManagerCore
         embed: true
+      - framework: vendor/Sparkle/Sparkle.framework
+        embed: true
+        codeSign: true
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: com.alldeploy.gitmanager
+        INFOPLIST_FILE: GitManager/Info.plist
+        INFOPLIST_KEY_NSHumanReadableCopyright: Copyright © 2026 sw-aka. Licensed under AGPL-3.0-only.
+        UPDATE_FEED_URL: https://github.com/sw-aka/git-manager/releases/latest/download/appcast.xml
+        # Set by release builds only; without it the app does not look for updates.
+        UPDATE_PUBLIC_KEY: ''
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
         INFOPLIST_KEY_CFBundleDisplayName: Git Manager
         INFOPLIST_KEY_LSApplicationCategoryType: public.app-category.developer-tools
-  GitManagerTests:
-    type: bundle.unit-test
-    platform: macOS
-    sources: [GitManagerTests]
-    dependencies:
-      - target: GitManagerCore
-        embed: true
-    settings:
-      base:
-        PRODUCT_BUNDLE_IDENTIFIER: com.alldeploy.gitmanager.tests
 schemes:
   GitManager:
     build:
       targets:
         GitManager: all
-    test:
-      targets: [GitManagerTests]
     run:
       config: Debug

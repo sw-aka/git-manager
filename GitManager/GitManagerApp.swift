@@ -5,6 +5,7 @@ import SwiftUI
 struct GitManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) private var delegate
     @State private var model = AppModel()
+    @StateObject private var updater = Updater()
 
     var body: some Scene {
         WindowGroup("Git Manager", id: "main") {
@@ -13,7 +14,10 @@ struct GitManagerApp: App {
                 .task { await model.start() }
         }
         .defaultSize(width: 1150, height: 760)
-        Settings { SettingsView(model: model) }
+        .commands {
+            CommandGroup(after: .appInfo) { CheckForUpdatesButton(updater: updater) }
+        }
+        Settings { SettingsView(model: model, updater: updater) }
         MenuBarExtra {
             MenuBarView(model: model)
         } label: {
