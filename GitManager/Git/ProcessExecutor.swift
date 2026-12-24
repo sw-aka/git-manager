@@ -295,13 +295,6 @@ struct ProcessExecutor: Sendable {
         }
     }
 
-    static var runningCommandCount: Int { active.withLock { $0.groups.count } }
-
-    /// Lets commands run again after `beginShutdown`, for tests only.
-    static func endShutdownForTesting() {
-        active.withLock { $0.shuttingDown = false }
-    }
-
     private static func spawnFailure(_ code: Int32) -> CommandResult {
         CommandResult(stdout: "", stderr: String(cString: strerror(code)), exitCode: -1)
     }

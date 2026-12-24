@@ -1,16 +1,9 @@
 .PHONY: build gen run clean
 
-# The development repository adds tests and maintenance targets here.
 PROJECT_SPEC := project.yml
--include Makefile.dev
-
-SWIFT_SANDBOX_FLAGS :=
-ifneq ($(origin NONO_CAP_FILE),undefined)
-SWIFT_SANDBOX_FLAGS := OTHER_SWIFT_FLAGS='$$(inherited) -Xfrontend -disable-sandbox'
-endif
 
 build: gen
-	xcodebuild -project GitManager.xcodeproj -scheme GitManager -configuration Release -derivedDataPath build/DerivedData $(SWIFT_SANDBOX_FLAGS) build
+	xcodebuild -project GitManager.xcodeproj -scheme GitManager -configuration Release -derivedDataPath build/DerivedData build
 	rm -rf build/GitManager.app
 	ditto build/DerivedData/Build/Products/Release/GitManager.app build/GitManager.app
 

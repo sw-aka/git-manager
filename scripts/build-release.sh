@@ -14,10 +14,6 @@ rm -rf build/release
 mkdir -p build/release
 set -- "MARKETING_VERSION=$version" "CURRENT_PROJECT_VERSION=$version" "UPDATE_PUBLIC_KEY=$key" \
 	'ARCHS=arm64 x86_64' ONLY_ACTIVE_ARCH=NO
-if [ -n "${NONO_CAP_FILE:-}" ]; then
-	# shellcheck disable=SC2016 # Xcode expands $(inherited), not the shell.
-	set -- "$@" 'OTHER_SWIFT_FLAGS=$(inherited) -Xfrontend -disable-sandbox'
-fi
 if [ -n "${UPDATE_FEED_URL:-}" ]; then set -- "$@" "UPDATE_FEED_URL=$UPDATE_FEED_URL"; fi
 xcodebuild -project GitManager.xcodeproj -scheme GitManager -configuration Release \
 	-destination 'generic/platform=macOS' -derivedDataPath build/ReleaseData "$@" build

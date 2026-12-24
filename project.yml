@@ -1,6 +1,6 @@
 name: GitManager
 options:
-  # Keep test bundles free of the target preset's BUNDLE_LOADER setting.
+  # Apply project presets only; target settings are listed below.
   settingPresets: project
   deploymentTarget:
     macOS: '15.0'

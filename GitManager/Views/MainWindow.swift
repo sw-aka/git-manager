@@ -4,7 +4,6 @@ import AppKit
 
 struct MainWindow: View {
     @Environment(\.colorScheme) private var colorScheme
-    @Environment(\.openWindow) private var openWindow
     @Bindable var model: AppModel
     @State private var addingRemote = false
     @State private var transferringSetup = false
@@ -126,12 +125,6 @@ struct MainWindow: View {
                     Label(model.isRefreshing ? "Refreshing…" : "Refresh All", systemImage: "arrow.clockwise")
                 }.disabled(model.isRefreshing)
             }
-        }
-        .onAppear {
-            #if DEBUG
-            AppWindows.startLifecycleTest(using: openWindow)
-            AppWindows.startQuitTest()
-            #endif
         }
         .sheet(isPresented: $transferringSetup) { ConfigurationTransferView(model: model) }
         .sheet(isPresented: $addingRemote) { AddRemoteSheet(model: model) }
