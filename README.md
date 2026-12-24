@@ -1,39 +1,111 @@
-# Git Manager
+<p align="center"><img src="GitManager/Assets.xcassets/AppIcon.appiconset/icon_128x128@2x.png" width="112" alt="Git Manager icon"></p>
 
-A native macOS app for watching local and SSH-hosted Git repositories. See changes, ahead/behind counts and recent commits, sync branches, and open repositories in Zed or VS Code.
+<h1 align="center">Git Manager</h1>
 
-Requires macOS 15+, Xcode, and XcodeGen. No third-party dependencies.
+<p align="center">See which of your Git repositories need attention, on this Mac and on machines you reach over SSH, and sync them safely.</p>
+
+<p align="center"><a href="https://github.com/sw-aka/git-manager/releases/latest"><strong>Download for macOS</strong></a></p>
+
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/overview-dark.png">
+  <img alt="Git Manager with repositories grouped in the sidebar, each showing its branch, changed files and commits to pull or push, and the recent commits of the selected repository on the right." src="docs/screenshots/overview-light.png">
+</picture>
+
+- **Everything in one list.** Each row shows the branch, changed files, and commits to pull (↓) and push (↑).
+- **Local and remote.** Watch folders on this Mac and repositories on any host you reach over SSH.
+- **Careful sync.** Sync pulls with fast-forward only, then pushes. It never merges, rebases or stashes your work.
+- **Always at hand.** The menu bar shows what needs syncing, even with the window closed.
+- **Straight to your editor.** Open any repository in Zed or VS Code, including over SSH.
+
+## Install
+
+Requires macOS 15 or later, on Apple silicon or Intel, and Git from Apple's Command Line Tools (`xcode-select --install`).
+
+1. Download `GitManager-VERSION.zip` from the [latest release](https://github.com/sw-aka/git-manager/releases/latest). If that page has no release yet, [build the app](#build-from-source) instead.
+2. Open the ZIP and move **GitManager** to your **Applications** folder.
+3. Open it. Git Manager is not notarized by Apple, so macOS blocks it the first time. Choose **Done**, not Move to Trash.
+4. Open **System Settings > Privacy & Security**, scroll down to **Security**, and choose **Open Anyway** next to the message about GitManager. Confirm with your password or Touch ID.
+
+You need to do this only once. Updates installed from inside the app open normally.
+
+<details>
+<summary><strong>Verify your download</strong> (optional)</summary>
+
+Download the `.sha256` file from the same release as well. Safari unpacks ZIP files as it downloads them and moves the ZIP to the Trash: put it back in Downloads first, or turn off **Open "safe" files after downloading** in Safari's settings. Then, in Terminal:
 
 ```sh
-make gen
-make build
-make test
-make smoke
-make run
+cd ~/Downloads
+shasum -a 256 -c GitManager-VERSION.zip.sha256
+ditto -x -k GitManager-VERSION.zip verify
+codesign --verify --deep --strict verify/GitManager.app
+codesign -d --extract-certificates=verify/certificate verify/GitManager.app
+shasum -a 256 verify/certificate0
 ```
 
-The app embeds the GitManagerCore framework for models, Git/services, and Foundation/Observation app state. Tests run unhosted via `xcrun xctest`; `make smoke` checks that the Release app stays alive for five seconds. When `NONO_CAP_FILE` is set, make disables the Swift macro plugin sandbox for xcodebuild.
+The last value must match `SIGNING_CERTIFICATE_SHA256` in [`scripts/release-identity.txt`](scripts/release-identity.txt).
 
-Add a local repository or a parent folder; Git Manager discovers repositories up to two directory levels down, skipping hidden folders and node_modules. Unreadable folders show a warning beside their source; accessible repositories still appear. Add remote repositories with an SSH host (including aliases or user@host), optional port, and an absolute or home-relative path (`~` or `~/project`). Remote paths are normalized, and duplicate entries are refused. Host spelling is preserved exactly because SSH aliases can be case-sensitive. Existing SSH configuration and credential helpers apply; background Git and SSH commands cannot open password dialogs.
+</details>
 
-Select a repository to see the last 20 commits. Sync runs a fast-forward-only pull with autostash disabled, checks for unresolved conflicts, then pushes; without an upstream it can publish the branch to origin. If status output exceeds the capture limit, changed files show a lower bound such as `46603+`, with an error and Sync disabled. Errors appear beside the repository and in its detail view. Each list row is a single line showing the repository, branch, changed files and ↓behind ↑ahead; Sync, Open in Editor and Refresh are in the detail view, the row's context menu and the menu bar. Remove a source from its context menu, the detail view or a folder header, or select several rows (Cmd or Shift click) and press Delete. Every removal asks for confirmation, listing each source and how many repositories it removes; files on disk are never touched. Removing a folder stops tracking its repositories unless another source also provides them. Overlapping folders and symlink aliases share one repository row and operation lock.
+## Get started
 
-Use the arrow beside Open in Zed or Open in VS Code to choose an editor and open the repository. Clicking the main button opens it with the saved choice. Each repository remembers its last selected editor across refreshes and app restarts, including selections made from the row context menu or menu bar. Repositories without a saved choice use Zed. Install editors in `/Applications`; VS Code SSH repositories require Microsoft's [Remote - SSH extension](https://code.visualstudio.com/docs/remote/ssh). Local folders can use the app directly if its bundled CLI is missing; remote repositories require the bundled CLI.
+1. Choose **Add Local Folder** and pick a repository, or a folder that contains your projects. Git Manager finds repositories up to two levels down, skipping hidden folders and `node_modules`. macOS may ask for permission to read the folder.
+2. To watch a repository on another machine, choose **Add Remote Repo** and enter an SSH host (an alias from `~/.ssh/config` or `user@host`) and its path there. Paths are suggested as you type.
+3. Select a repository to see its last 20 commits, and choose **Sync** when it has something to pull or push.
 
-Create a named group with New Group in the toolbar, or right-click a repository and choose Move to Group. Groups can mix local and remote repositories, including individual repositories discovered in the same folder. Hover a group heading and click + to create a subgroup, or choose New Subgroup from its context menu. Use the chevron or click a heading to collapse or expand it; each group and Ungrouped remember their expanded state across restarts. A group's count includes repositories in all its subgroups.
+Git Manager uses your existing Git and SSH setup. It cannot show password prompts, so Git and SSH must already work in Terminal without asking for one: use an SSH agent, or a credential helper for HTTPS.
 
-Drag a group heading onto the middle of another heading to nest it. Drop at the top or bottom edge of a heading to reorder it at that level; the insertion line shows where it will go. Its entire subtree moves with it. Drop a group on Ungrouped to return it to the top level. A group cannot be placed inside itself or any of its descendants. Names must be unique among sibling groups. Right-click a heading to rename or dissolve a group; dissolving keeps its repositories and promotes its subgroups to the parent level (or the top level), adding a numeric suffix if a promoted name already exists there.
+## Sync
 
-Cmd or Shift select several repositories to move them together. Drag a repository onto another row to insert it before that row, or onto a group heading to append it to that group; empty and collapsed groups accept drops too. The row context menu also offers Move Up and Move Down, and Move to Group lists the full paths of nested groups. Groups, membership and ordering survive refreshes and restarts. Source Folders at the bottom of the sidebar retain folder warnings and the Change Folder and Remove Source menus.
+![Two commits from a teammate appear on design-tokens and Sync pulls them, then Sync pushes two local commits from atlas-web.](docs/screenshots/sync.webp)
 
-Choose Export / Import Setup in the toolbar or Settings to transfer your watch list as readable JSON text. Copy it or save a file, then paste it or choose the file on another Mac. The document includes local folder sources, SSH hosts/ports/paths, nested and empty groups, group and repository order, expanded state, fetch interval, and editor choices. Import validates the complete document and shows the current sources and repository counts before replacing the setup; Cancel is the default. Paths and SSH aliases are used as written, so repositories and SSH configuration must already exist on the destination Mac. Import does not clone repositories, transfer credentials, or change files on disk. Local folders are rescanned, and unavailable repositories keep their saved group and position.
+Sync runs a fast-forward-only pull, checks that nothing is left unmerged, then pushes. A branch without an upstream is published to `origin`. If anything fails, Sync stops and shows the error beside the repository. When your branch and its upstream have both moved on, the pull is refused, and you decide in your editor or Terminal how to combine them.
 
-Closing the main window keeps Git Manager running. Use Open Window in the menu bar to reopen it. After `make test`, `make window-smoke` verifies that lifecycle in the Debug app.
+Git Manager fetches every five minutes; change the interval in Settings. **Refresh All** fetches immediately. If a repository has too many changes to list, its count is shown as a minimum, such as `46603+`, and Sync is disabled.
 
-The menu bar shows repositories needing synchronization and offers Sync, Open in Editor, Refresh All, and Open Window. Refresh All rescans local folders and fetches every repository. Status refreshes, fetches, and Sync share a limit of four repository operations; process execution also has a six-command cap and runs off Swift's cooperative thread pool. Settings controls the background fetch interval (default five minutes).
+For repositories on another machine, Git runs on that machine, so that machine needs access to the Git server. Agent forwarding (`ForwardAgent yes` for that host) lets it use the keys in your agent.
 
-Sources, settings, editor choices, repository groups and ordering are saved in `~/Library/Application Support/GitManager/state.json`. For isolated tests or development, `GIT_MANAGER_DATA_DIR` overrides this directory.
+## Organize
 
-If saved state cannot be decoded, Git Manager preserves it as `state.corrupt-<timestamp>.json` and shows a notice before starting with an empty list. Missing or unknown settings use defaults. If state cannot be read or preserved, saving is disabled for that session.
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="docs/screenshots/attention-dark.png">
+  <img alt="The Needs attention filter, showing only repositories with changes or commits to sync." src="docs/screenshots/attention-light.png">
+</picture>
 
-The app icon and menu bar icon are drawn in `Design/AppIcon.svg` and `Design/MenuBarIcon.svg`; run `make icons` after editing them.
+- **Needs attention** shows only repositories with changes, commits to sync, or errors.
+- **New Group** creates a group. Drag repositories onto it, and drag groups into each other to nest them. Groups can mix local and remote repositories.
+- Select several repositories with ⌘ or ⇧ to move or remove them together. Removing a source stops watching it and never touches files on disk.
+- **Export / Import Setup** copies your whole watch list to another Mac as readable text. It contains paths and host names, but no credentials.
+
+## Editors
+
+The arrow beside the **Open in** button chooses Zed or VS Code, and each repository remembers your choice. Editors must be in the Applications folder. Opening SSH repositories in VS Code needs Microsoft's [Remote - SSH](https://code.visualstudio.com/docs/remote/ssh) extension.
+
+## Updates
+
+Git Manager checks GitHub for a new version once a day and tells you when there is one. Nothing is downloaded or installed until you choose to. Turn the daily check off in Settings, or choose **GitManager > Check for Updates…** at any time. Every update is verified against a key built into the app.
+
+## Uninstall
+
+Quit Git Manager with ⌘Q and move it from Applications to the Trash. To remove its data as well, delete `~/Library/Application Support/GitManager` and `~/Library/Preferences/com.alldeploy.gitmanager.plist`.
+
+Closing the window keeps the app in the menu bar. Quitting stops it, including its SSH connections.
+
+## Privacy
+
+Git Manager has no account, analytics or server of its own. It contacts only your Git remotes and SSH hosts, and GitHub to look for updates. Your list of repositories stays in `~/Library/Application Support/GitManager/state.json` on your Mac.
+
+## Build from source
+
+Requires Xcode 27 (other versions are untested).
+
+```sh
+git clone https://github.com/sw-aka/git-manager.git
+cd git-manager
+make build
+```
+
+The app is created at `build/GitManager.app`; `make run` opens it. The first build downloads two pinned tools into `vendor/` and checks them: [XcodeGen](https://github.com/yonaskolb/XcodeGen), which generates the Xcode project, and [Sparkle](https://sparkle-project.org), which installs updates. An app you build yourself reports version 0.0.0 and does not look for updates.
+
+## License
+
+Copyright © 2026 sw-aka. Git Manager is free software under the **GNU Affero General Public License, version 3 only** (`AGPL-3.0-only`), without any warranty. See [LICENSE](LICENSE). Sparkle keeps its own license; see [THIRD_PARTY_NOTICES.md](THIRD_PARTY_NOTICES.md).
