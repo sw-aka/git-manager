@@ -83,6 +83,8 @@ struct RepoDetail: View {
                     }.padding(.vertical, 7)
                         .listRowBackground(commit.isUnpushed ? Color.orange.opacity(0.04) : Color.clear)
                 }.listStyle(.plain)
+                    // Rows inserted into a live List keep an estimated height that clips their second line.
+                    .id(repo.commits.map(\.id))
             }
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
