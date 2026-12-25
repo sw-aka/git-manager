@@ -24,7 +24,7 @@ Requires macOS 15 or later, on Apple silicon or Intel, and Git from Apple's Comm
 1. Download `GitManager-VERSION.zip` from the [latest release](https://github.com/sw-aka/git-manager/releases/latest). If that page has no release yet, [build the app](#build-from-source) instead.
 2. Open the ZIP and move **GitManager** to your **Applications** folder.
 3. Open it. Git Manager is not notarized by Apple, so macOS blocks it the first time. Choose **Done**, not Move to Trash.
-4. Open **System Settings > Privacy & Security**, scroll down to **Security**, and choose **Open Anyway** next to the message about GitManager. Confirm with your password or Touch ID.
+4. Open **System Settings > Privacy & Security**, scroll down to **Security**, and choose **Open Anyway** next to the message about GitManager. Choose **Open Anyway** again and enter an administrator password.
 
 You need to do this only once. Updates installed from inside the app open normally.
 
