@@ -31,10 +31,11 @@ private protocol ProcessGitRunner: GitRunner {
 
 extension ProcessGitRunner {
     /// Runs Git; commands that may reach a Git server use SSH in batch mode unless the
-    /// repository's configuration names its own SSH command.
+    /// repository's configuration names its own SSH command. A merge can download files in a
+    /// partial clone or with Git LFS.
     fileprivate func execute(args: [String], timeout: TimeInterval) async -> CommandResult {
         var batchSSH = false
-        if let name = args.first, ["fetch", "pull", "push"].contains(name) {
+        if let name = args.first, ["fetch", "merge", "push"].contains(name) {
             let configured = await executor.run(
                 command(args: ["config", "--get", "core.sshCommand"], batchSSH: false), timeout: 15)
             // Git exits with 1 when the setting is absent.

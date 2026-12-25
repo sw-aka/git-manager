@@ -26,7 +26,7 @@ Requires macOS 15 or later, on Apple silicon or Intel, and Git from Apple's Comm
 3. Open it. Git Manager is not notarized by Apple, so macOS blocks it the first time. Choose **Done**, not Move to Trash.
 4. Open **System Settings > Privacy & Security**, scroll down to **Security**, and choose **Open Anyway** next to the message about GitManager. Choose **Open Anyway** again and enter an administrator password.
 
-You need to do this only once. Updates installed from inside the app open normally.
+You need to do this only once. Updates installed from inside the app should open without these steps.
 
 <details>
 <summary><strong>Verify your download</strong> (optional)</summary>
