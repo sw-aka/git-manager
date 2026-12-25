@@ -25,6 +25,7 @@ struct MenuBarView: View {
         }
         SettingsLink { Text("Settings…") }
         Divider()
-        Button("Quit Git Manager") { NSApp.terminate(nil) }.keyboardShortcut("q")
+        // Through the action, because a direct call while the app waits for a merge would quit at once.
+        Button("Quit Git Manager") { NSApp.sendAction(#selector(NSApplication.terminate(_:)), to: nil, from: nil) }.keyboardShortcut("q")
     }
 }

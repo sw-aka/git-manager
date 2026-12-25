@@ -29,6 +29,10 @@ enum SSHControlMasters {
 }
 
 public enum AppShutdown {
+    /// Call when the app is about to quit: no new merge starts. Returns whether one is still writing files.
+    public static func mustWaitForMerge() -> Bool { ProcessExecutor.refuseMerges() }
+    public static var isMerging: Bool { ProcessExecutor.isMerging }
+
     /// Stops every Git and SSH process the app started, including background SSH
     /// master connections, waiting at most `timeout` seconds. Call when the app quits.
     /// No new command starts afterwards, so no new master can appear once the sockets are listed.

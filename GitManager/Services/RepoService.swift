@@ -160,7 +160,20 @@ public struct RepoService: Sendable {
         if config.succeeded, config.truncated || config.stdout.contains("+") {
             return Self.refusal("Git is set up to force pushes to origin (remote.origin.push), which could overwrite a branch with this name there. Nothing was pushed. Push in Terminal, or change that setting.")
         }
-        return await runner.run(args: ["push", "--set-upstream", "origin", branch], timeout: 60)
+        // A branch can follow another repository, such as a fork, without having been fetched from there.
+        // Publishing it to origin would put it in the wrong place and replace that link.
+        var link: [String: String] = [:]
+        for name in ["remote", "merge"] {
+            let setting = await runner.run(args: ["config", "--get", "branch.\(branch).\(name)"], timeout: 15)
+            guard setting.succeeded || (setting.exitCode == 1 && !setting.timedOut) else { return setting }
+            if setting.succeeded { link[name] = Self.lastLine(setting) }
+        }
+        let ref = "refs/heads/" + branch
+        if link["remote", default: "origin"] != "origin" || link["merge", default: ref] != ref {
+            return Self.refusal("This branch is already linked to another remote branch, which Git does not track here. Nothing was pushed, because publishing it on origin would put it in the wrong place. Push it in Terminal.")
+        }
+        // The full name, because Git would read a leading + in a branch name as the order to force the push.
+        return await runner.run(args: ["push", "--set-upstream", "origin", ref], timeout: 60)
     }
 
     /// The answer of a command that prints one line. A shell start file on an SSH host may print text before it.

@@ -42,7 +42,9 @@ extension ProcessGitRunner {
             guard configured.succeeded || (configured.exitCode == 1 && !configured.timedOut) else { return configured }
             batchSSH = !configured.succeeded
         }
-        return await executor.run(command(args: args, batchSSH: batchSSH), timeout: timeout)
+        var invocation = command(args: args, batchSSH: batchSSH)
+        invocation.writesFiles = args.first == "merge"
+        return await executor.run(invocation, timeout: timeout)
     }
 }
 

@@ -5,6 +5,8 @@ import Synchronization
 struct CommandInvocation: Equatable, Sendable {
     let executable: String
     let arguments: [String]
+    /// A merge: stopping it halfway leaves a half-written working tree, so quitting waits for it.
+    var writesFiles = false
 }
 
 public struct CommandResult: Equatable, Sendable {
@@ -140,8 +142,10 @@ struct ProcessExecutor: Sendable {
     // is never signalled after its leader could have been reused, and no command
     // can start once the app has begun quitting.
     private struct ActiveGroups {
-        var groups: Set<pid_t> = []
+        var groups: [pid_t: CommandInvocation] = [:]
+        var refusesMerges = false
         var shuttingDown = false
+        var isMerging: Bool { groups.values.contains(where: \.writesFiles) }
     }
     private static let active = Mutex(ActiveGroups())
     static let shutdownMessage = "Git Manager is quitting."
@@ -221,7 +225,7 @@ struct ProcessExecutor: Sendable {
         let argumentValues = [command.executable] + command.arguments
         let environmentValues = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         let started: Bool = active.withLock { state in
-            guard !state.shuttingDown else { return false }
+            guard !state.shuttingDown, !(state.refusesMerges && command.writesFiles) else { return false }
             code = withCStringArray(argumentValues) { argv in
                 withCStringArray(environmentValues) { envp in
                     command.executable.withCString {
@@ -229,7 +233,7 @@ struct ProcessExecutor: Sendable {
                     }
                 }
             }
-            if code == 0 { state.groups.insert(pid) }
+            if code == 0 { state.groups[pid] = command }
             return true
         }
         guard started else { return CommandResult(stdout: "", stderr: shutdownMessage, exitCode: -1) }
@@ -248,7 +252,7 @@ struct ProcessExecutor: Sendable {
             let (waited, failure) = active.withLock { state in
                 let waited = waitpid(pid, &status, WNOHANG)
                 let failure = errno
-                if waited == pid || (waited == -1 && failure != EINTR) { state.groups.remove(pid) }
+                if waited == pid || (waited == -1 && failure != EINTR) { state.groups[pid] = nil }
                 return (waited, failure)
             }
             if waited == pid { break }
@@ -265,7 +269,7 @@ struct ProcessExecutor: Sendable {
                 while DispatchTime.now() < grace { _ = poll(nil, 0, 10) }
                 // Always kill the group, even if its leader exited on SIGTERM.
                 kill(-pid, SIGKILL)
-                active.withLock { _ = $0.groups.remove(pid) }
+                active.withLock { $0.groups[pid] = nil }
                 while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
                 break
             }
@@ -278,20 +282,29 @@ struct ProcessExecutor: Sendable {
         return CommandResult(stdout: stdout, stderr: stderr, exitCode: exitCode, timedOut: timedOut, truncated: capture.wasTruncated)
     }
 
+    /// Lets no new merge start and returns whether one is still running.
+    static func refuseMerges() -> Bool {
+        active.withLock { state in
+            state.refusesMerges = true
+            return state.isMerging
+        }
+    }
+    static var isMerging: Bool { active.withLock { $0.isMerging } }
+
     /// Used when the app quits: refuses every later command and sends SIGTERM to
     /// every running command's process group, so no Git or SSH child outlives the
     /// app. Each interrupted run then returns normally.
     static func beginShutdown() {
         active.withLock { state in
             state.shuttingDown = true
-            for group in state.groups { kill(-group, SIGTERM) }
+            for group in state.groups.keys { kill(-group, SIGTERM) }
         }
     }
 
     /// Sends SIGKILL to every process group still running; the last step of quitting.
     static func killRemainingCommands() {
         active.withLock { state in
-            for group in state.groups { kill(-group, SIGKILL) }
+            for group in state.groups.keys { kill(-group, SIGKILL) }
         }
     }
 

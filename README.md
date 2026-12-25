@@ -48,7 +48,7 @@ The last value must match `SIGNING_CERTIFICATE_SHA256` in [`scripts/release-iden
 
 ## Get started
 
-1. Choose **Add Local Folder** and pick a repository, or a folder that contains your projects. Git Manager finds repositories up to two levels down, skipping hidden folders and `node_modules`. macOS may ask for permission to read the folder.
+1. Choose **Add Local Folder** and pick a repository, or a folder that contains your projects. Git Manager finds repositories up to two levels down, skipping hidden folders and `node_modules`. Add only folders you trust: Git runs commands that a repository's own configuration names. macOS may ask for permission to read the folder.
 2. To watch a repository on another machine, choose **Add Remote Repo** and enter an SSH host (an alias from `~/.ssh/config` or `user@host`) and its path there. Paths are suggested as you type.
 3. Select a repository to see its last 20 commits, and choose **Sync** when it has something to pull or push.
 
