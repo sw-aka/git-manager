@@ -2,6 +2,10 @@ import Foundation
 import GitManagerCore
 import SwiftUI
 
+extension SourceRemovalPlan {
+    var removeTitle: String { entries.count == 1 ? "Remove 1 Source…" : "Remove \(entries.count) Sources…" }
+}
+
 struct RemovalConfirmation {
     var plan: SourceRemovalPlan
     let isBulk: Bool
@@ -12,18 +16,20 @@ struct RemovalConfirmation {
         if !isBulk, let entry = plan.entries.first, plan.entries.count == 1 {
             switch entry.source {
             case .local(let folder):
-                prompt = "Remove folder \(folder.path) and its \(entry.repositoryCount) repositories from Git Manager?"
+                prompt = "Stop watching the folder \(folder.path.displayText) and its \(repositories(entry.repositoryCount))?"
             case .remote(let remote):
-                let name = URL(fileURLWithPath: remote.path).lastPathComponent
-                prompt = "Remove \(name) (\(remote.host):\(remote.path))?"
+                let name = (remote.path as NSString).lastPathComponent.displayText
+                prompt = "Stop watching \(name) (\(remote.host):\(remote.path.displayText))?"
                     + (remote.port.map { "\nSSH port: \($0)." } ?? "")
             }
         } else {
-            prompt = "Remove \(plan.entries.count) sources (\(plan.repositoryCount) repositories) from Git Manager?"
+            prompt = "Stop watching \(plan.entries.count) sources (\(repositories(plan.repositoryCount)))?"
         }
         return prompt + " Files on disk are not changed."
     }
 }
+
+func repositories(_ count: Int) -> String { count == 1 ? "1 repository" : "\(count) repositories" }
 
 struct RemovalConfirmationSheet: View {
     let confirmation: RemovalConfirmation
@@ -35,25 +41,25 @@ struct RemovalConfirmationSheet: View {
             Text(confirmation.message).font(.headline)
             if confirmation.requiresReconfirmation {
                 Text("The repositories changed while this was open. Please confirm again.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.quiet)
             }
             List(confirmation.plan.entries) { entry in
                 HStack(alignment: .top, spacing: 12) {
                     VStack(alignment: .leading, spacing: 3) {
                         Text(name(entry.source)).font(.body.weight(.semibold))
-                        Text(path(entry.source)).font(.caption).foregroundStyle(.secondary)
+                        Text(path(entry.source)).font(.caption).foregroundStyle(Color.quiet)
                             .textSelection(.enabled)
                     }
                     Spacer(minLength: 0)
-                    Text("\(entry.repositoryCount) repositories").font(.caption)
+                    Text(repositories(entry.repositoryCount)).font(.caption)
                         .fixedSize()
                 }
                 .padding(.vertical, 3)
             }
             .listStyle(.plain)
             if confirmation.plan.retainedRepositoryCount > 0 {
-                Text("\(confirmation.plan.retainedRepositoryCount) repositories will stay in Git Manager because another source provides them.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("\(repositories(confirmation.plan.retainedRepositoryCount)) will stay in Git Manager because another source provides \(confirmation.plan.retainedRepositoryCount == 1 ? "it" : "them").")
+                    .font(.caption).foregroundStyle(Color.quiet)
             }
             HStack {
                 Spacer()
@@ -62,22 +68,22 @@ struct RemovalConfirmationSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540, height: 380)
+        .frame(width: 540, height: confirmation.plan.entries.count > 2 ? 380 : 290)
         .onExitCommand(perform: cancel)
     }
 
     private func name(_ source: RepoSource) -> String {
         switch source {
         case .local: source.title
-        case .remote(let remote): URL(fileURLWithPath: remote.path).lastPathComponent
+        case .remote(let remote): (remote.path as NSString).lastPathComponent.displayText
         }
     }
 
     private func path(_ source: RepoSource) -> String {
         switch source {
-        case .local(let folder): folder.path
+        case .local(let folder): folder.path.displayText
         case .remote(let remote):
-            "\(remote.host):\(remote.path)" + (remote.port.map { " [port \($0)]" } ?? "")
+            "\(remote.host):\(remote.path.displayText)" + (remote.port.map { " [port \($0)]" } ?? "")
         }
     }
 }

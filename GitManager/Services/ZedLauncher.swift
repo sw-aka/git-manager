@@ -35,7 +35,7 @@ public struct ZedLauncher: Sendable {
             if cliExists { return CommandInvocation(executable: cliPath, arguments: [location.path]) }
             return CommandInvocation(executable: "/usr/bin/open", arguments: ["-a", "Zed", location.path])
         case .remote(var remote):
-            guard cliExists else { throw ValidationError.message("Zed's CLI is missing; reinstall Zed to open SSH repositories.") }
+            guard cliExists else { throw ValidationError.message("A part of Zed that opens SSH repositories is missing. Reinstall Zed.") }
             remote.path = location.path
             return CommandInvocation(executable: cliPath, arguments: [try remoteURI(remote)])
         }

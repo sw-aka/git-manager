@@ -48,6 +48,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 @MainActor
 enum AppWindows {
+    /// Reads the saved list only after making sure that no other copy is using it.
+    static func makeModel() -> AppModel {
+        guard !InstanceLock.acquire() else { return AppModel() }
+        NSApplication.shared.setActivationPolicy(.regular)
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.messageText = "Git Manager is already running"
+        alert.informativeText = "Look for its icon in the menu bar. A second copy would overwrite the list of the first."
+        alert.addButton(withTitle: "Quit This Copy")
+        alert.runModal()
+        exit(0)
+    }
+
     static func openMain(using openWindow: OpenWindowAction) {
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)

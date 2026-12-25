@@ -43,6 +43,14 @@ public enum RemotePathCompletion {
 
 /// Lists the folders in a directory on an SSH host, with the same options as repository commands.
 public struct RemoteDirectoryLister: Sendable {
+    public enum Listing: Equatable, Sendable {
+        case folders([String])
+        /// The host answered, but this directory could not be listed.
+        case failed
+        /// SSH could not connect or sign in, so other directories on this host would fail too.
+        case unreachable
+    }
+
     private let executor: ProcessExecutor
 
     public init() { executor = ProcessExecutor() }
@@ -59,15 +67,20 @@ public struct RemoteDirectoryLister: Sendable {
             ["find", "-L", ".", "-mindepth", "1", "-maxdepth", "1", "-type", "d", "-print0"].map(SSHGitRunner.quote))
     }
 
-    /// Folder names in the directory, or nil when the host or path is invalid or the listing failed.
     /// Unreadable entries make `find` exit non-zero, so readable names are still returned then.
-    public func folders(host: String, port: Int?, directory: String) async -> [String]? {
+    public func folders(host: String, port: Int?, directory: String) async -> Listing {
         guard let runner = try? runner(host: host, port: port, directory: directory),
-              let command = try? command(host: host, port: port, directory: directory) else { return nil }
+              let command = try? command(host: host, port: port, directory: directory) else { return .failed }
         let result = await runner.executor.run(command, timeout: 10)
-        guard !result.timedOut, result.succeeded || !result.stdout.isEmpty else { return nil }
+        return Self.listing(from: result)
+    }
+
+    static func listing(from result: CommandResult) -> Listing {
+        // ssh itself exits with 255.
+        guard !result.timedOut, result.exitCode != 255 else { return .unreachable }
+        guard result.succeeded || !result.stdout.isEmpty else { return .failed }
         // A truncated listing may end inside a name; keep only complete entries.
         let output = result.truncated ? String(result.stdout[..<(result.stdout.lastIndex(of: "\0") ?? result.stdout.startIndex)]) : result.stdout
-        return RemotePathCompletion.parse(output)
+        return .folders(RemotePathCompletion.parse(output))
     }
 }

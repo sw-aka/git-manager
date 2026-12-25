@@ -14,6 +14,10 @@ struct AddRemoteSheet: View {
     @State private var listings: [ListingKey: [String]] = [:]
     @State private var highlighted = 0
     @State private var suggestionsHidden = false
+    @State private var choseWithArrows = false
+    @State private var failedListing: ListingKey?
+    /// Not asked again while typing: each try may count as a failed sign-in and lock the user out.
+    @State private var unreachableHosts: Set<ListingKey> = []
     private let lister = RemoteDirectoryLister()
 
     /// One remote directory listing; suggestions are filtered locally while typing within it.
@@ -21,6 +25,7 @@ struct AddRemoteSheet: View {
         let host: String
         let port: Int?
         let directory: String
+        var wholeHost: Self { Self(host: host, port: port, directory: "") }
     }
 
     init(model: AppModel, editing: RemoteRepoSource? = nil) {
@@ -33,22 +38,23 @@ struct AddRemoteSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 20) {
-            Text(editing == nil ? "Add Remote Repo" : "Edit Remote Repo").font(.title2.bold())
+            Text(editing == nil ? "Add Remote Repository" : "Edit Remote Repository").font(.title2.bold())
             Form {
                 TextField("SSH host", text: $host, prompt: Text("alias or user@host"))
                 TextField("Port (optional)", text: $port, prompt: Text("22"))
                 LabeledContent("Repository path") {
                     let suggestions = suggestions
                     VStack(alignment: .leading, spacing: 4) {
-                        CompletingTextField(text: $path, isFocused: $pathFocused,
+                        CompletingTextField(text: $path, isFocused: $pathFocused, label: "Repository path",
                                             placeholder: "/home/user/project or ~/project", onKey: handleKey)
                         if !suggestionsHidden && pathFocused && !suggestions.isEmpty { suggestionList(suggestions) }
+                        if let listingNote { Text(listingNote).font(.caption).foregroundStyle(Color.quiet) }
                     }
                 }
             }
-            Text("Uses your existing SSH configuration and agent. Each remote repository is added individually.")
-                .font(.caption).foregroundStyle(.secondary)
-            if let error { Text(error).foregroundStyle(.red).font(.callout) }
+            Text("Connecting must already work in Terminal without a password. Add each repository on its own.")
+                .font(.caption).foregroundStyle(Color.quiet)
+            if let error { ProblemLabel(text: error) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -59,7 +65,12 @@ struct AddRemoteSheet: View {
         .padding(24).frame(width: 480)
         // Only while editing the path, so typing the host does not connect to partial host names.
         .task(id: pathFocused ? listingKey : nil) { await loadListing() }
-        .onChange(of: path) { highlighted = 0; suggestionsHidden = false }
+        .onChange(of: pathFocused) { if !pathFocused { unreachableHosts = [] } }
+        // Switching apps, for example to load a key, does not end editing.
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            unreachableHosts = []
+        }
+        .onChange(of: path) { highlighted = 0; suggestionsHidden = false; choseWithArrows = false }
     }
 
     private var listingKey: ListingKey? {
@@ -68,6 +79,13 @@ struct AddRemoteSheet: View {
         guard trimmedPort.isEmpty || Int(trimmedPort) != nil else { return nil }
         return ListingKey(host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: Int(trimmedPort),
                           directory: query.directory)
+    }
+
+    /// Adding stays possible: the host may only be offline now.
+    private var listingNote: String? {
+        guard let key = listingKey, !key.host.isEmpty, listings[key] == nil else { return nil }
+        if key == failedListing || unreachableHosts.contains(key.wholeHost) { return "Could not list folders on \(key.host). Check the host, or add the path anyway." }
+        return pathFocused ? "Looking for folders on \(key.host)…" : nil
     }
 
     private var suggestions: [String] {
@@ -104,12 +122,25 @@ struct AddRemoteSheet: View {
         let current = suggestions
         guard !suggestionsHidden, !current.isEmpty else { return false }
         switch key {
-        case .tab: accept(current[min(highlighted, current.count - 1)])
-        case .down: highlighted = min(highlighted + 1, current.count - 1)
-        case .up: highlighted = max(highlighted - 1, 0)
+        case .tab:
+            // Without a started name or an arrow key, Tab means "next field", not "take the first folder".
+            guard choseWithArrows || RemotePathCompletion.query(for: path)?.prefix.isEmpty == false else { return false }
+            accept(current[min(highlighted, current.count - 1)])
+        case .enter:
+            // Return adds the repository unless the arrow keys picked a folder.
+            guard choseWithArrows else { return false }
+            accept(current[min(highlighted, current.count - 1)])
+        case .down: moveHighlight(to: min(highlighted + 1, current.count - 1), in: current)
+        case .up: moveHighlight(to: max(highlighted - 1, 0), in: current)
         case .escape: suggestionsHidden = true
         }
         return true
+    }
+
+    private func moveHighlight(to index: Int, in names: [String]) {
+        highlighted = index
+        choseWithArrows = true
+        AccessibilityNotification.Announcement(names[index]).post()
     }
 
     private func accept(_ name: String) {
@@ -121,9 +152,19 @@ struct AddRemoteSheet: View {
         guard pathFocused, let key = listingKey, listings[key] == nil else { return }
         // Wait for typing to pause before connecting; a newer key cancels this task.
         try? await Task.sleep(for: .milliseconds(250))
-        guard !Task.isCancelled,
-              let names = await lister.folders(host: key.host, port: key.port, directory: key.directory) else { return }
-        listings[key] = names
+        guard !Task.isCancelled else { return }
+        // Checked after the pause: the failure of an earlier folder may have arrived meanwhile.
+        guard !unreachableHosts.contains(key.wholeHost) else { failedListing = key; return }
+        let listing = await lister.folders(host: key.host, port: key.port, directory: key.directory)
+        // Results are kept per directory, so one that arrives after more typing is still right.
+        switch listing {
+        case .folders(let names): listings[key] = names
+        case .failed: if !Task.isCancelled { failedListing = key }
+        case .unreachable:
+            // Keeps the note visible while the host or port is corrected.
+            if !Task.isCancelled { failedListing = key }
+            if pathFocused { unreachableHosts.insert(key.wholeHost) }
+        }
     }
 
     private func save() {

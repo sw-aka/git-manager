@@ -6,16 +6,20 @@ struct GroupHeaderRow: View {
     let model: AppModel
     let group: RepoGroup?
     let depth: Int
+    let count: Int
+    let attention: Int
     let dragState: SidebarDragState
     let newSubgroup: (UUID) -> Void
     let rename: (RepoGroup) -> Void
     @Environment(\.colorScheme) private var colorScheme
     @State private var hovered = false
+    @State private var confirmingUngroup = false
     @State private var rowHeight: CGFloat = 32
     @FocusState private var addFocused: Bool
 
     private var title: String { group?.name ?? (model.organization.groups.isEmpty ? "Repositories" : "Ungrouped") }
-    private var expanded: Bool { group?.isExpanded ?? model.organization.ungroupedExpanded }
+    private var expanded: Bool { model.isFiltering || (group?.isExpanded ?? model.organization.ungroupedExpanded) }
+    private var attentionText: String { attention == 1 ? "1 repository needs attention" : "\(attention) repositories need attention" }
     private var dropPosition: GroupDropPosition? {
         guard case .group(let id, let position) = dragState.target, id == group?.id else { return nil }
         return position
@@ -41,15 +45,26 @@ struct GroupHeaderRow: View {
                 .help("Create subgroup in \(title)")
                 .accessibilityLabel("Create subgroup in \(title)")
             }
-            Text("\(model.repositoryCount(in: group?.id))")
+            // An open group shows its repositories; a closed one would hide that they need something.
+            if !expanded && attention > 0 {
+                HStack(spacing: 2) {
+                    Image(systemName: "exclamationmark.circle")
+                    Text("\(attention)").monospacedDigit()
+                }
+                .fixedSize()
+                .foregroundStyle(Color.primary)
+                .accessibilityElement(children: .ignore)
+                .accessibilityLabel(attentionText)
+                .help(attentionText)
+            }
+            Text("\(count)")
                 .monospacedDigit()
                 .fixedSize()
-                .padding(.trailing, 16)
-                .accessibilityLabel("\(model.repositoryCount(in: group?.id)) repositories including subgroups")
+                .accessibilityLabel("\(count) \(count == 1 ? "repository" : "repositories") including subgroups")
                 .modifier(GroupDragSource(group: group, colorScheme: colorScheme, dragState: dragState))
         }
         .font(.caption.weight(.semibold))
-        .foregroundStyle(.secondary)
+        .foregroundStyle(Color.quiet)
         .padding(.leading, CGFloat(depth) * 16)
         .padding(.vertical, 3)
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -87,8 +102,14 @@ struct GroupHeaderRow: View {
                         .disabled(!model.canDropGroup(group.id, on: nil, position: .inside))
                 }
                 Divider()
-                Button("Dissolve Group (Keep Repositories and Subgroups)") { model.removeGroup(group.id) }
+                Button("Ungroup (Keep Repositories and Subgroups)…") { confirmingUngroup = true }
             }
+        }
+        .confirmationDialog("Ungroup \(title)?", isPresented: $confirmingUngroup) {
+            Button("Ungroup") { if let group { model.removeGroup(group.id) } }
+            Button("Cancel", role: .cancel) {}
+        } message: {
+            Text("Its repositories and subgroups move up one level. This cannot be undone.")
         }
     }
 
@@ -98,11 +119,16 @@ struct GroupHeaderRow: View {
             .truncationMode(.tail)
             .frame(maxWidth: .infinity, alignment: .leading)
             .contentShape(Rectangle())
+            .accessibilityAddTraits(.isHeader)
             .modifier(GroupDragSource(group: group, colorScheme: colorScheme,
                                       dragState: dragState, click: toggleExpanded))
     }
 
-    private func toggleExpanded() { model.setGroupExpanded(group?.id, to: !expanded) }
+    private func toggleExpanded() {
+        // A filter shows every group with a match open; keep the user's own choice for later.
+        guard !model.isFiltering else { return }
+        model.setGroupExpanded(group?.id, to: !expanded)
+    }
 }
 
 private struct GroupDragSource: ViewModifier {

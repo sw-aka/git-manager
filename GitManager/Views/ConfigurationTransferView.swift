@@ -31,7 +31,7 @@ struct ConfigurationTransferView: View {
                 Text(importing
                      ? "Paste the complete exported text or choose a file. Review it before replacing your current setup."
                      : "Copy or save your folder sources, SSH repositories, nested groups, ordering, and preferences as plain text.")
-                    .foregroundStyle(.secondary)
+                    .foregroundStyle(Color.quiet)
                 Group {
                     if importing {
                         TextEditor(text: $importedText)
@@ -49,8 +49,8 @@ struct ConfigurationTransferView: View {
                     .background(.background, in: RoundedRectangle(cornerRadius: 6))
                     .overlay(RoundedRectangle(cornerRadius: 6).stroke(.separator))
                     .accessibilityLabel(importing ? "Setup text to import" : "Exported setup text")
-                Text("Paths and SSH aliases are used as written and must exist on the destination Mac. Git repositories, credentials, and SSH configuration are not included.")
-                    .font(.caption).foregroundStyle(.secondary)
+                Text("The same folders and SSH host names must exist on the other Mac. Repositories, passwords, keys and SSH settings are not included.")
+                    .font(.caption).foregroundStyle(Color.quiet)
                 feedback
                 HStack {
                     if importing {
@@ -66,14 +66,16 @@ struct ConfigurationTransferView: View {
                     Button("Close") { dismiss() }.keyboardShortcut(.cancelAction)
                     if importing {
                         Button("Review Import…", action: prepareReview)
+                            .keyboardShortcut(.defaultAction)
                             .disabled(importedText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                     }
                 }
             }
         }
         .padding(24)
-        .frame(width: 740, height: 600)
+        .frame(width: 680, height: 520)
         .onAppear {
+            importing = model.sources.isEmpty
             do { exportedText = try model.exportConfiguration() }
             catch { self.error = error.localizedDescription }
         }
@@ -83,33 +85,44 @@ struct ConfigurationTransferView: View {
     }
 
     @ViewBuilder private var feedback: some View {
-        if let error { Text(error).foregroundStyle(.red).textSelection(.enabled) }
-        if let notice { Text(notice).foregroundStyle(.secondary) }
+        if let error { ProblemLabel(text: error) }
+        if let notice { Text(notice).foregroundStyle(Color.quiet) }
     }
 
     private func reviewContent(_ review: ImportReview) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             Text("Replace the current setup?").font(.headline)
-            Text("Import \(review.imported.sources.count) sources, \(review.imported.organization.groups.count) groups, and \(review.imported.organization.repositoryOrder.count) repository positions. Group nesting, order, expanded state, and preferences will be restored.")
-            Text("The current sources listed below will be replaced. Files on disk are not changed.")
+            let sourceCount = review.imported.sources.count, groupCount = review.imported.organization.groups.count
+            Text("The imported setup has \(sourceCount) \(sourceCount == 1 ? "source" : "sources") and \(groupCount) \(groupCount == 1 ? "group" : "groups"). Its order, nesting and preferences are used too.")
+            Text("Import only a setup file you trust. Git Manager checks every folder and connects to every SSH host it names, and Git runs commands that a repository's own configuration names.")
+                .fontWeight(.semibold)
+            Text("The current sources listed below will be replaced. Files on disk are not changed. A copy of the current setup is kept in ~/Library/Application Support/GitManager, so you can import it again.")
             if review.needsReconfirmation {
-                Text("The current setup changed while you were reviewing it. Nothing was imported. Review the updated list and confirm again.")
-                    .foregroundStyle(.orange)
+                ProblemLabel(text: "The current setup changed while you were reviewing it. Nothing was imported. Review the updated list and confirm again.",
+                             color: .orange)
             }
-            if review.removalPlan.entries.isEmpty {
-                ContentUnavailableView("No current sources", systemImage: "folder")
-            } else {
-                List(review.removalPlan.entries) { entry in
-                    VStack(alignment: .leading, spacing: 4) {
-                        Text(sourceDescription(entry.source)).textSelection(.enabled)
-                        Text("\(entry.repositoryCount) repositories").font(.caption).foregroundStyle(.secondary)
-                    }.padding(.vertical, 3)
-                }.listStyle(.plain)
-            }
-            Text("Import restores the watch list. Local folders are rescanned; unavailable paths remain configured until they become accessible.")
-                .font(.caption).foregroundStyle(.secondary)
+            List {
+                Section("Sources to import (\(review.imported.sources.count))") {
+                    if review.imported.sources.isEmpty { Text("None").foregroundStyle(Color.quiet) }
+                    // Not by source ID: a setup exported here has the same IDs as the list below.
+                    ForEach(Array(review.imported.sources.enumerated()), id: \.offset) { _, source in
+                        Text(source.fullDescription).textSelection(.enabled).padding(.vertical, 3)
+                    }
+                }
+                Section("Current sources to replace (\(review.removalPlan.entries.count))") {
+                    if review.removalPlan.entries.isEmpty { Text("None").foregroundStyle(Color.quiet) }
+                    ForEach(review.removalPlan.entries) { entry in
+                        VStack(alignment: .leading, spacing: 4) {
+                            Text(entry.source.fullDescription).textSelection(.enabled)
+                            Text(repositories(entry.repositoryCount)).font(.caption).foregroundStyle(Color.quiet)
+                        }.padding(.vertical, 3)
+                    }
+                }
+            }.listStyle(.plain)
+            Text("Folders that do not exist on this Mac stay in the list and are used once they appear.")
+                .font(.caption).foregroundStyle(Color.quiet)
             if operationsRunning {
-                Text("Waiting for repository operations to finish…").foregroundStyle(.secondary)
+                Text("Waiting for repository operations to finish…").foregroundStyle(Color.quiet)
             }
             feedback
             HStack {
@@ -119,14 +132,6 @@ struct ConfigurationTransferView: View {
                 Button("Replace Setup", role: .destructive) { confirm(review) }
                     .disabled(operationsRunning)
             }
-        }
-    }
-
-    private func sourceDescription(_ source: RepoSource) -> String {
-        switch source {
-        case .local(let folder): folder.path
-        case .remote(let remote):
-            "\(remote.host):\(remote.path)" + (remote.port.map { " (SSH port \($0))" } ?? "")
         }
     }
 

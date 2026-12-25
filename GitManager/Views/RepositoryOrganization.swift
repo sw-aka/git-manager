@@ -27,10 +27,10 @@ struct GroupNameSheet: View {
         VStack(alignment: .leading, spacing: 16) {
             Text(request.group != nil ? "Rename Group" : request.parentID != nil ? "New Subgroup" : "New Group").font(.headline)
             if request.group == nil, let parentID = request.parentID {
-                Text("In: \(model.organization.path(of: parentID))").font(.caption).foregroundStyle(.secondary)
+                Text("In: \(model.organization.path(of: parentID))").font(.caption).foregroundStyle(Color.quiet)
             }
             TextField("Group name", text: $name).focused($nameFocused).onSubmit(save)
-            if let error { Text(error).font(.callout).foregroundStyle(.red) }
+            if let error { ProblemLabel(text: error) }
             HStack {
                 Spacer()
                 Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction)
@@ -124,7 +124,7 @@ private struct RepositoryDropDelegate: DropDelegate {
     let target: SidebarDropTarget
 
     func validateDrop(info: DropInfo) -> Bool {
-        dragState.acceptsRepositoryDrop(before: before) && info.hasItemsConforming(to: [.plainText])
+        dragState.acceptsRepositoryDrop(before: before, selection: model.selection) && info.hasItemsConforming(to: [.plainText])
     }
 
     func dropEntered(info: DropInfo) { updateTarget(info) }

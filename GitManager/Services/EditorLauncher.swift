@@ -53,7 +53,7 @@ struct VSCodeLauncher: Sendable {
             return CommandInvocation(executable: "/usr/bin/open", arguments: ["-a", "Visual Studio Code", location.path])
         case .remote(var remote):
             guard cliExists else {
-                throw ValidationError.message("VS Code's CLI is missing; reinstall VS Code to open SSH repositories.")
+                throw ValidationError.message("A part of VS Code that opens SSH repositories is missing. Reinstall VS Code.")
             }
             remote.path = location.path
             return CommandInvocation(executable: cliPath, arguments: ["--folder-uri", try remoteURI(remote)])
@@ -71,7 +71,7 @@ struct VSCodeLauncher: Sendable {
             throw ValidationError.message("Could not resolve the remote repository path: command output was truncated.")
         }
         guard result.succeeded else {
-            throw ValidationError.message("Could not resolve the remote repository path: \(result.failureMessage)")
+            throw ValidationError.message("Could not open the repository on the remote machine: \(result.failureMessage)")
         }
         let path = result.stdout.hasSuffix("\n") ? String(result.stdout.dropLast()) : result.stdout
         remote.path = path

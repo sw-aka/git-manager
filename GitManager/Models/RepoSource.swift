@@ -49,13 +49,18 @@ public struct RemoteRepoSource: Codable, Hashable, Sendable, Identifiable {
         guard !host.isEmpty, !host.hasPrefix("-"), hostParts.count <= 2,
               hostParts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("-") }),
               host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
-            throw ValidationError.message("Enter an SSH host alias or user@host without spaces or options.")
+            throw ValidationError.message("Enter a host name, user@host, or a name from your SSH config, without spaces. The port has its own field.")
+        }
+        // One colon is never an IPv6 address; SSH would look up a host with this whole name.
+        let hostname = hostParts[hostParts.count - 1]
+        guard hostname.contains("[") ? !hostname.contains("]:") : hostname.filter({ $0 == ":" }).count != 1 else {
+            throw ValidationError.message("Enter the host without its port. The port has a field of its own.")
         }
         if let port, !(1...65535).contains(port) {
             throw ValidationError.message("Port must be between 1 and 65535.")
         }
         guard (path.hasPrefix("/") || path == "~" || path.hasPrefix("~/")), !path.contains("\0"), !path.contains("\n"), !path.contains("\r") else {
-            throw ValidationError.message("Use an absolute path or a home-relative path (~ or ~/...).")
+            throw ValidationError.message("Enter the full path, starting with / or with ~/ for your home folder on that machine.")
         }
     }
 }
@@ -79,8 +84,15 @@ public enum RepoSource: Codable, Hashable, Sendable, Identifiable {
     }
     public var title: String {
         switch self {
-        case .local(let source): URL(fileURLWithPath: source.path).lastPathComponent
+        case .local(let source): (source.path as NSString).lastPathComponent.displayText
         case .remote(let source): source.host
+        }
+    }
+    /// The whole folder or SSH address, for lists the user checks before a decision.
+    public var fullDescription: String {
+        switch self {
+        case .local(let source): source.path.displayText
+        case .remote(let source): "\(source.host):\(source.path)".displayText + (source.port.map { " (SSH port \($0))" } ?? "")
         }
     }
 }
@@ -114,11 +126,13 @@ public struct RepoLocation: Hashable, Sendable {
         case .remote(let remote): "remote:\(remote.host.utf8.count):\(remote.host):\(remote.port.map(String.init) ?? "default"):\(path)"
         }
     }
-    public var name: String { URL(fileURLWithPath: path).lastPathComponent }
+    // Not URL(fileURLWithPath:): it looks the path up on disk, and a network disk that is gone
+    // would freeze every view that shows a name.
+    public var name: String { (path as NSString).lastPathComponent.displayText }
     public var displayPath: String {
         switch source {
-        case .local: path
-        case .remote(let remote): "\(remote.host)\(remote.port.map { ":\($0)" } ?? ""):\(path)"
+        case .local: path.displayText
+        case .remote(let remote): "\(remote.host)\(remote.port.map { ":\($0)" } ?? ""):\(path)".displayText
         }
     }
 }

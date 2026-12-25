@@ -1,13 +1,14 @@
 import AppKit
 import SwiftUI
 
-/// A text field that reports Tab, Up, Down and Escape so a suggestion list can handle them.
+/// A text field that reports Tab, Return, Up, Down and Escape so a suggestion list can handle them.
 /// Each handler returns false to keep the field's normal behaviour (for example Tab moving focus).
 struct CompletingTextField: NSViewRepresentable {
-    enum Key { case tab, up, down, escape }
+    enum Key { case tab, enter, up, down, escape }
 
     @Binding var text: String
     @Binding var isFocused: Bool
+    let label: String
     let placeholder: String
     let onKey: (Key) -> Bool
 
@@ -16,6 +17,7 @@ struct CompletingTextField: NSViewRepresentable {
     func makeNSView(context: Context) -> NSTextField {
         let field = NSTextField(string: text)
         field.placeholderString = placeholder
+        field.setAccessibilityLabel(label)
         field.delegate = context.coordinator
         field.lineBreakMode = .byTruncatingHead
         field.cell?.isScrollable = true
@@ -45,6 +47,7 @@ struct CompletingTextField: NSViewRepresentable {
         func control(_ control: NSControl, textView: NSTextView, doCommandBy selector: Selector) -> Bool {
             switch selector {
             case #selector(NSResponder.insertTab(_:)): parent.onKey(.tab)
+            case #selector(NSResponder.insertNewline(_:)): parent.onKey(.enter)
             case #selector(NSResponder.moveUp(_:)): parent.onKey(.up)
             case #selector(NSResponder.moveDown(_:)): parent.onKey(.down)
             case #selector(NSResponder.cancelOperation(_:)): parent.onKey(.escape)

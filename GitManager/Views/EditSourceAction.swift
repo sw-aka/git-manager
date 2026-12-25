@@ -9,7 +9,7 @@ struct EditSourceAction: View {
 
     var body: some View {
         if repo.locations.count == 1 {
-            Button("Edit Source...") { editSource(repo.location.source.id) }
+            Button("Edit Source…") { editSource(repo.location.source.id) }
         } else {
             Menu("Edit Source") {
                 ForEach(model.sources.filter { repo.sourceIDs.contains($0.id) }) { source in

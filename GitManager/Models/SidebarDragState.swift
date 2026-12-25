@@ -43,8 +43,10 @@ public final class SidebarDragState {
         sessionID = nil
     }
 
-    public func acceptsRepositoryDrop(before id: String?) -> Bool {
+    /// Dragging one of several selected repositories moves all of them, so none of them can be the target.
+    public func acceptsRepositoryDrop(before id: String?, selection: Set<String> = []) -> Bool {
         guard case .repository(let draggedID) = payload else { return false }
-        return draggedID != id
+        guard let id else { return true }
+        return draggedID != id && !(selection.contains(draggedID) && selection.contains(id))
     }
 }

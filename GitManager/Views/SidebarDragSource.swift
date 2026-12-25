@@ -40,7 +40,8 @@ struct SidebarDragSource: NSViewRepresentable {
 
         override func hitTest(_ point: NSPoint) -> NSView? {
             // Keep context menus, tooltips and drop destinations on the SwiftUI row.
-            guard NSApp.currentEvent?.type == .leftMouseDown else { return nil }
+            guard let event = NSApp.currentEvent, event.type == .leftMouseDown,
+                  !event.modifierFlags.contains(.control) else { return nil }
             return super.hitTest(point)
         }
 

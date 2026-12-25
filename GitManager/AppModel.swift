@@ -10,9 +10,13 @@ public final class AppModel {
     public private(set) var sourceScanErrors: [UUID: [ScanIssue]] = [:]
     public private(set) var busy: Set<String> = []
     public private(set) var syncing: Set<String> = []
+    /// Operations that started by themselves; the list shows no progress for them.
+    public private(set) var quiet: Set<String> = []
+    public func showsProgress(_ id: String) -> Bool { busy.contains(id) && !quiet.contains(id) }
     public private(set) var isRefreshing = false
     public var message: String?
     public var needsAttentionOnly = false
+    public var searchText = ""
     public var selection: Set<String> = []
 
     @ObservationIgnored private let store: Store
@@ -23,6 +27,23 @@ public final class AppModel {
     @ObservationIgnored private let limiter = WorkLimiter()
     @ObservationIgnored private var timer: Task<Void, Never>?
     @ObservationIgnored private var started = false
+    private struct SyncFailure {
+        let branch: String, message: String
+        var isDivergence: Bool { message.localizedCaseInsensitiveContains("Not possible to fast-forward") }
+    }
+    /// A failed fetch, kept until one succeeds. Automatic fetches skip some rounds after each
+    /// failure, and stop after a failed sign-in: repeating those can lock the user out.
+    /// `endpoint` is set when SSH could not connect to the repository's own machine; its status is then unknown too.
+    private struct FetchFailure { let message: String; var count: Int, roundsToSkip: Int; let isSignIn: Bool, endpoint: String?; let date = Date() }
+    @ObservationIgnored private var fetchFailures: [String: FetchFailure] = [:]
+    /// SSH hosts that did not answer. Only the round in which that happened uses this.
+    @ObservationIgnored private var unreachableHosts: [String: (message: String, date: Date)] = [:]
+    /// Checks that have not started a fetch and may end without one, with the fetches waiting for them.
+    @ObservationIgnored private var checksWithoutFetch: [String: [CheckedContinuation<Void, Never>]] = [:]
+    @ObservationIgnored private var unresponsiveSources: Set<UUID> = []
+    @ObservationIgnored private var scanGeneration = 0
+    @ObservationIgnored private var lastLocalCheck = Date.distantPast
+    @ObservationIgnored private var syncFailures: [String: SyncFailure] = [:]
 
     public convenience init(store: Store = Store()) {
         self.init(store: store, serviceFactory: { RepoService(location: $0) })
@@ -49,7 +70,7 @@ public final class AppModel {
             settings.fetchIntervalMinutes = settings.validatedInterval
         } catch {
             persistenceEnabled = false
-            message = "Could not load saved sources and settings. The existing file is unchanged and saving is disabled: \(error.localizedDescription)"
+            message = "Your saved list and settings could not be opened. The file was not changed, but anything you change now will be lost when you quit. Check that you can open the file, then restart Git Manager. \(error.localizedDescription)"
         }
     }
 
@@ -58,23 +79,91 @@ public final class AppModel {
         return organization.outline().flatMap { entry in ordered.filter { organization.groupByRepository[$0.id] == entry.id } }
             + ordered.filter { organization.groupByRepository[$0.id] == nil }
     }
-    public var visibleRepos: [RepoRecord] { orderedRepos.filter { !needsAttentionOnly || $0.status.needsAttention } }
+    public var visibleRepos: [RepoRecord] { orderedRepos.filter(isVisible) }
+    private var searchTerms: [Substring] { searchText.split(whereSeparator: \.isWhitespace) }
+    public var isFiltering: Bool { needsAttentionOnly || !searchTerms.isEmpty }
+
+    private func isVisible(_ repo: RepoRecord) -> Bool {
+        guard !needsAttentionOnly || repo.status.needsAttention else { return false }
+        return searchTerms.allSatisfy { term in
+            repo.location.displayPath.localizedStandardContains(term)
+                || (repo.status.isLoaded && repo.status.branch.localizedStandardContains(term))
+        }
+    }
+
+    /// The list as shown. While a filter is on, every group with a match is open and the
+    /// others are left out, without changing which groups the user has expanded.
+    public var sidebarItems: [SidebarItem] {
+        let filtering = isFiltering
+        let ordered = organization.ordered(repos)
+        let shown = filtering ? ordered.filter(isVisible) : ordered
+        let outline = organization.outline()
+        let groupIDs = Set(outline.map(\.id))
+        let members = Dictionary(grouping: shown) { repo in
+            organization.groupByRepository[repo.id].flatMap { groupIDs.contains($0) ? $0 : nil }
+        }
+        // The first and last repository of each group, including hidden ones, cannot move further.
+        let all = filtering ? Dictionary(grouping: ordered) { organization.groupByRepository[$0.id] } : [:]
+        func movable(_ repo: RepoRecord) -> SidebarItem.Moves {
+            let group = organization.groupByRepository[repo.id]
+            let siblings = filtering ? all[group] : members[group]
+            return .init(up: siblings?.first?.id != repo.id, down: siblings?.last?.id != repo.id)
+        }
+        func attention(_ repos: [RepoRecord]?) -> Int { repos?.filter(\.status.needsAttention).count ?? 0 }
+        var counts: [UUID: Int] = [:]
+        var attentionCounts: [UUID: Int] = [:]
+        // Children follow their parent in the outline, so in reverse their counts are final first.
+        for entry in outline.reversed() {
+            let total = counts[entry.id, default: 0] + (members[entry.id]?.count ?? 0)
+            counts[entry.id] = total
+            let waiting = attentionCounts[entry.id, default: 0] + attention(members[entry.id])
+            attentionCounts[entry.id] = waiting
+            if let parent = entry.group.parentID {
+                counts[parent, default: 0] += total
+                attentionCounts[parent, default: 0] += waiting
+            }
+        }
+        let parents = Set(outline.compactMap(\.group.parentID))
+        var items: [SidebarItem] = []
+        for entry in filtering ? outline : organization.outline(visibleOnly: true) {
+            let count = counts[entry.id, default: 0]
+            if filtering && count == 0 { continue }
+            items.append(.group(entry, count: count, attention: attentionCounts[entry.id, default: 0]))
+            guard filtering || entry.group.isExpanded else { continue }
+            let records = members[entry.id] ?? []
+            items.append(contentsOf: records.map { .repository($0, depth: entry.depth + 1, canMove: movable($0)) })
+            if records.isEmpty && !parents.contains(entry.id) { items.append(.empty(groupID: entry.id, depth: entry.depth + 1)) }
+        }
+        let ungrouped = members[nil] ?? []
+        if filtering {
+            if shown.isEmpty { return [.noMatches] }
+            if ungrouped.isEmpty { return items }
+        }
+        items.append(.ungrouped(count: ungrouped.count, attention: attention(ungrouped)))
+        if filtering || organization.ungroupedExpanded {
+            items.append(contentsOf: ungrouped.map { .repository($0, depth: 1, canMove: movable($0)) })
+            if ungrouped.isEmpty { items.append(.empty(groupID: nil, depth: 1)) }
+        }
+        return items
+    }
     public var syncRepos: [RepoRecord] { orderedRepos.filter { $0.status.needsSync } }
+    /// Repositories whose last check failed, so nothing is known about new commits.
+    public var uncheckedRepos: [RepoRecord] { orderedRepos.filter { ($0.status.isStale || !$0.status.isLoaded) && $0.status.error != nil } }
     public var menuBarTitle: String { syncRepos.isEmpty ? "" : String(syncRepos.count) }
     public var selectedRepos: [RepoRecord] { orderedRepos.filter { selection.contains($0.id) } }
     public var selectedRepo: RepoRecord? { selection.count == 1 ? selectedRepos.first : nil }
+    /// Selected repositories that Sync can handle now. Publishing a new branch stays a choice for one repository,
+    /// and a branch that differs from its upstream both ways needs a decision first.
+    public var selectedSyncRepos: [RepoRecord] {
+        selectedRepos.filter { $0.status.needsSync && $0.status.canSync && !$0.status.publishesBranch
+                && !($0.status.ahead > 0 && $0.status.behind > 0) && !busy.contains($0.id) }
+    }
     public var selectedRemovalPlan: SourceRemovalPlan {
         SourceRemovalPlan.forRepositories(selection, sources: sources, repos: repos)
     }
 
     public func repositories(in groupID: UUID?, visibleOnly: Bool = true) -> [RepoRecord] {
         (visibleOnly ? visibleRepos : orderedRepos).filter { organization.groupByRepository[$0.id] == groupID }
-    }
-
-    public func repositoryCount(in groupID: UUID?) -> Int {
-        guard let groupID else { return repositories(in: nil, visibleOnly: false).count }
-        let ids = organization.subtreeIDs(of: groupID)
-        return repos.filter { organization.groupByRepository[$0.id].map { ids.contains($0) } ?? false }.count
     }
 
     public func setGroupExpanded(_ id: UUID?, to expanded: Bool) {
@@ -182,7 +271,8 @@ public final class AppModel {
             guard repositoryID == nil else { return false }
             return dropGroup(id, on: groupID, position: position)
         case .repository(let id):
-            return moveRepositories([id], to: groupID, before: repositoryID)
+            // Dragging one of several selected repositories moves all of them.
+            return moveRepositories(selection.contains(id) ? selection : [id], to: groupID, before: repositoryID)
         }
     }
 
@@ -266,9 +356,14 @@ public final class AppModel {
     public func start() async {
         guard !started else { return }
         started = true
-        await refreshAll(fetch: false)
+        await refreshAll(fetch: false, automatic: true)
         scheduleTimer()
-        await refreshAll(fetch: true)
+        if settings.fetchesAutomatically { await refreshAll(automatic: true) }
+    }
+
+    public func setFetchesAutomatically(_ enabled: Bool) {
+        settings.fetchesAutomatically = enabled
+        persist()
     }
 
     public func setInterval(_ minutes: Int) {
@@ -281,20 +376,48 @@ public final class AppModel {
         timer?.cancel()
         let seconds = settings.validatedInterval * 60
         timer = Task { [weak self] in
+            var last = (ContinuousClock.now, SuspendingClock.now)
             while !Task.isCancelled {
-                do { try await Task.sleep(for: .seconds(seconds)) } catch { return }
+                do {
+                    try await Task.sleep(for: .seconds(seconds))
+                    if Self.slept(elapsed: last.0.duration(to: .now), awake: last.1.duration(to: .now)) {
+                        // An overdue round starts at once after waking, before Wi-Fi or a VPN is back.
+                        self?.forgetFetchDelays()
+                        try await Task.sleep(for: .seconds(20), clock: .suspending)
+                    }
+                } catch { return }
                 guard let self else { return }
-                await self.refreshAll(fetch: true)
+                last = (.now, .now)
+                await self.refreshAll(fetch: self.settings.fetchesAutomatically, automatic: true)
             }
         }
     }
 
+    /// `awake` leaves out the time the Mac slept.
+    static func slept(elapsed: Duration, awake: Duration) -> Bool { elapsed - awake > .seconds(5) }
+
+    /// Failures from before the Mac slept say little about the network now. Failed sign-ins stay paused.
+    func forgetFetchDelays() {
+        for (id, failure) in fetchFailures where !failure.isSignIn {
+            fetchFailures[id]?.count = 0
+            fetchFailures[id]?.roundsToSkip = 0
+        }
+    }
+
+    /// Resolving a path on a disk that does not answer would freeze the app.
+    private func comparablePath(_ folder: LocalFolderSource) -> String {
+        unresponsiveSources.contains(folder.id) ? folder.path : RepoLocation.canonicalLocalPath(folder.path)
+    }
+
     public func addLocal(_ url: URL) {
         let path = RepoLocation.canonicalLocalPath(url.path)
-        guard !sources.contains(where: { if case .local(let folder) = $0 { RepoLocation.canonicalLocalPath(folder.path) == path } else { false } }) else { return }
+        guard !sources.contains(where: { if case .local(let folder) = $0 { comparablePath(folder) == path } else { false } }) else {
+            message = "\(url.lastPathComponent.displayText) is already being watched."
+            return
+        }
         sources.append(.local(LocalFolderSource(path: path)))
         persist()
-        Task { await refreshAll() }
+        Task { await sourcesChanged() }
     }
 
     public func addRemote(_ remote: RemoteRepoSource) throws {
@@ -303,7 +426,7 @@ public final class AppModel {
         guard !containsRemote(remote) else { throw ValidationError.message("This remote repository is already added.") }
         sources.append(.remote(remote))
         persist()
-        Task { await refreshAll() }
+        Task { await sourcesChanged() }
     }
 
     /// Points an existing local folder source at a different folder, keeping its identity.
@@ -313,8 +436,9 @@ public final class AppModel {
         }
         let path = RepoLocation.canonicalLocalPath(url.path)
         guard !sources.contains(where: {
-            if case .local(let other) = $0 { other.id != sourceID && RepoLocation.canonicalLocalPath(other.path) == path } else { false }
+            if case .local(let other) = $0 { other.id != sourceID && comparablePath(other) == path } else { false }
         }) else { throw ValidationError.message("This folder is already added.") }
+        moveOrganization(from: comparablePath(folder), to: path, oldDiskAnswers: !unresponsiveSources.contains(sourceID))
         folder.path = path
         replaceSource(at: index, with: .local(folder))
     }
@@ -329,11 +453,40 @@ public final class AppModel {
         guard !containsRemote(remote) else { throw ValidationError.message("This remote repository is already added.") }
         let wasSelected = selectedRepos.contains { $0.sourceIDs.contains(remote.id) }
         if case .remote(let old) = sources[index] {
-            organization.replaceRepository(RepoLocation(source: .remote(old), path: old.path).id,
-                                           with: RepoLocation(source: .remote(remote), path: remote.path).id)
+            replaceRepositoryID(RepoLocation(source: .remote(old), path: old.path).id,
+                                with: RepoLocation(source: .remote(remote), path: remote.path).id)
         }
         replaceSource(at: index, with: .remote(remote))
         if wasSelected { selection.insert(RepoLocation(source: .remote(remote), path: remote.path).id) }
+    }
+
+    private func replaceRepositoryID(_ oldID: String, with newID: String) {
+        guard oldID != newID else { return }
+        organization.replaceRepository(oldID, with: newID)
+        if let editor = settings.repositoryEditors.removeValue(forKey: oldID) { settings.repositoryEditors[newID] = editor }
+    }
+
+    /// After a folder was moved or renamed, its repositories keep their group, order and editor.
+    private func moveOrganization(from oldRoot: String, to newRoot: String, oldDiskAnswers: Bool) {
+        let prefix = "local:" + oldRoot
+        let known = Set(organization.repositoryOrder).union(organization.groupByRepository.keys).union(settings.repositoryEditors.keys)
+        for id in known where id == prefix || id.hasPrefix(prefix + "/") {
+            let suffix = id.dropFirst(prefix.count)
+            func isRepository(_ root: String) -> Bool { FileManager.default.fileExists(atPath: root + suffix + "/.git") }
+            // A repository still at its old place was not moved; the new folder may hold another copy.
+            if !(oldDiskAnswers && isRepository(oldRoot)), isRepository(newRoot) { replaceRepositoryID(id, with: "local:" + newRoot + suffix) }
+        }
+    }
+
+    /// True when the next scan of a remaining local source will find this repository again.
+    private func isInRemainingSource(_ repo: RepoRecord) -> Bool {
+        guard case .local = repo.location.source else { return false }
+        let path = (repo.location.path as NSString).pathComponents
+        return sources.contains {
+            guard case .local(let folder) = $0 else { return false }
+            let root = (folder.path as NSString).pathComponents
+            return path.starts(with: root) && path.count - root.count <= Scanner.maximumDepth
+        }
     }
 
     private func containsRemote(_ remote: RemoteRepoSource) -> Bool {
@@ -350,7 +503,7 @@ public final class AppModel {
         sourceScanErrors[source.id] = nil
         dropLocations(of: [source.id])
         persist()
-        Task { await refreshAll() }
+        Task { await sourcesChanged() }
     }
 
     public func removeSource(_ sourceID: UUID) {
@@ -367,13 +520,19 @@ public final class AppModel {
 
     /// Detaches repositories from the given sources; repositories still provided by another source stay.
     private func dropLocations(of ids: Set<UUID>) {
-        let previousIDs = Set(repos.map(\.id))
+        let previous = repos
         repos = repos.compactMap { repo in
             let remaining = repo.locations.filter { !ids.contains($0.source.id) }
             return remaining.isEmpty ? nil : repo.withLocations(remaining)
         }
         selection.formIntersection(repos.map(\.id))
-        organization.removeRepositories(previousIDs.subtracting(repos.map(\.id)))
+        let remaining = Set(repos.map(\.id))
+        let removed = previous.filter { !remaining.contains($0.id) }
+        for repo in removed {
+            syncFailures[repo.id] = nil
+            fetchFailures[repo.id] = nil
+        }
+        organization.removeRepositories(Set(removed.filter { !isInRemainingSource($0) }.map(\.id)))
     }
 
     public var configurationState: StoredState {
@@ -392,14 +551,15 @@ public final class AppModel {
     @discardableResult
     public func importConfiguration(_ text: String, replacing expected: StoredState,
                                     removalPlan: SourceRemovalPlan) throws -> Bool {
-        let imported = try ConfigurationTransfer.parse(text)
+        let imported = try ConfigurationTransfer.parse(text, current: settings)
         guard persistenceEnabled else {
-            throw ValidationError.message("Saving is disabled because the existing state could not be loaded. Resolve that error before importing.")
+            throw ValidationError.message("Your saved list could not be opened at launch, so nothing can be saved now. Fix that file and restart Git Manager, then import.")
         }
         guard !isRefreshing, busy.isEmpty else {
-            throw ValidationError.message("Wait for repository operations to finish before importing.")
+            throw ValidationError.message("Git Manager is still checking or syncing repositories. Try again when it has finished.")
         }
         guard configurationState == expected, configurationRemovalPlan == removalPlan else { return false }
+        if configurationState != StoredState() { try store.keepBeforeImport(exportConfiguration()) }
         try saveState(imported)
         sources = imported.sources
         settings = imported.settings
@@ -408,48 +568,67 @@ public final class AppModel {
         sourceScanErrors = [:]
         selection = []
         needsAttentionOnly = false
+        searchText = ""
+        syncFailures = [:]
+        fetchFailures = [:]
         if started { scheduleTimer() }
         Task { await refreshAll(fetch: false) }
         return true
     }
 
     private func persist() {
-        guard persistenceEnabled else { return }
+        guard persistenceEnabled else {
+            message = "This change will be lost when you quit. Saving is disabled because the saved list could not be loaded."
+            return
+        }
         do { try saveState(StoredState(sources: sources, settings: settings, organization: organization)) }
-        catch { message = "Could not save sources, settings and repository organization: \(error.localizedDescription)" }
+        catch { message = "Your last change could not be saved: \(error.localizedDescription)" }
+    }
+
+    /// During a long refresh, at least list the new repositories; that refresh checks them at its end.
+    private func sourcesChanged() async {
+        if isRefreshing { await rescan() } else { await refreshAll(automatic: true) }
     }
 
     private func rescan() async {
         let sources = sources
-        let discovered = await Task.detached(priority: .utility) {
-            var records: [RepoRecord] = []
-            var errors: [UUID: [ScanIssue]] = [:]
+        scanGeneration += 1
+        let generation = scanGeneration
+        let outcomes = await withTaskGroup(of: (UUID, LocalScan.Outcome).self) { group in
             for source in sources {
-                switch source {
-                case .remote(let remote):
-                    records.append(RepoRecord(location: RepoLocation(source: source, path: remote.path)))
-                case .local(let folder):
-                    do {
-                        let scan = try Scanner().scan(in: folder.path)
-                        errors[source.id] = scan.issues
-                        for path in scan.repositories {
-                            records.append(RepoRecord(location: RepoLocation(source: source, path: path)))
-                        }
-                    } catch {
-                        errors[source.id] = [ScanIssue(path: folder.path, message: error.localizedDescription)]
-                    }
-                }
+                guard case .local(let folder) = source else { continue }
+                group.addTask { (source.id, await LocalScan.run(source, path: folder.path)) }
             }
-            return (records: records, errors: errors)
-        }.value
+            var outcomes: [UUID: LocalScan.Outcome] = [:]
+            for await (id, outcome) in group { outcomes[id] = outcome }
+            return outcomes
+        }
+        // An older scan does not know sources that were added since.
+        guard generation == scanGeneration else { return }
         let existing = Dictionary(uniqueKeysWithValues: repos.map { ($0.id, $0) })
         // Compare whole sources, not IDs: an edited source keeps its ID but its old results are stale.
         let current = Set(self.sources)
         let currentSourceIDs = Set(sources.filter { current.contains($0) }.map(\.id))
-        sourceScanErrors = discovered.errors.filter { currentSourceIDs.contains($0.key) && !$0.value.isEmpty }
+        var found: [RepoLocation] = []
+        var errors: [UUID: [ScanIssue]] = [:]
+        var unresponsive: Set<UUID> = []
+        for source in sources where currentSourceIDs.contains(source.id) {
+            switch (source, outcomes[source.id]) {
+            case (.remote(let remote), _): found.append(RepoLocation(source: source, path: remote.path))
+            case (.local, .found(let locations, let issues)?):
+                found += locations
+                if !issues.isEmpty { errors[source.id] = issues }
+            case (.local(let folder), _):
+                found += repos.flatMap(\.locations).filter { $0.source.id == source.id }
+                errors[source.id] = [ScanIssue(path: folder.path, message: "The disk did not answer. Repositories from the last check are still listed.")]
+                unresponsive.insert(source.id)
+            }
+        }
+        unresponsiveSources = unresponsive
+        sourceScanErrors = errors
         var consolidated: [RepoRecord] = []
         var indices: [String: Int] = [:]
-        for repo in discovered.records where currentSourceIDs.contains(repo.location.source.id) {
+        for repo in found.map(RepoRecord.init(location:)) {
             if let index = indices[repo.id] {
                 let previous = consolidated[index]
                 consolidated[index] = previous.withLocations(previous.locations + repo.locations)
@@ -458,59 +637,280 @@ public final class AppModel {
                 consolidated.append(existing[repo.id]?.withLocations(repo.locations) ?? repo)
             }
         }
+        for index in consolidated.indices where consolidated[index].sourceIDs.isSubset(of: unresponsive) {
+            consolidated[index].status.isStale = true // Also turns Sync off.
+        }
         repos = consolidated
         selection.formIntersection(repos.map(\.id))
+        keepOrganizationOfRenamedFolders()
     }
 
-    public func refreshAll(fetch: Bool = true) async {
+    /// Repositories are known by their real path. Renaming a folder from "work" to "Work", or moving it
+    /// and leaving a symbolic link, changes that path although its source still finds them.
+    /// They keep their group, order and editor.
+    private func keepOrganizationOfRenamedFolders() {
+        let known = Set(organization.repositoryOrder).union(organization.groupByRepository.keys).union(settings.repositoryEditors.keys)
+        let listed = Set(repos.map(\.id))
+        var new = listed.subtracting(known)
+        // Waits until every disk answers: resolving a path on a dead one would freeze the app.
+        guard !new.isEmpty, unresponsiveSources.isEmpty else { return }
+        let roots = sources.flatMap { source -> [(from: String, to: String)] in
+            guard case .local(let folder) = source else { return [] }
+            let real = RepoLocation.canonicalLocalPath(folder.path)
+            return [(folder.path + "/", real + "/"), (real + "/", real + "/")]
+        }
+        let candidates = Set(new.map { $0.lowercased() })
+        // Looked up on disk only when the scan just found a path like it: any other may lead to a dead disk.
+        func mayBeRenamed(_ old: String) -> Bool {
+            guard old.hasPrefix("local:") else { return false }
+            let path = String(old.dropFirst("local:".count)) + "/"
+            return roots.contains { root in
+                path.lowercased().hasPrefix(root.from.lowercased())
+                    && candidates.contains(String(("local:" + root.to + path.dropFirst(root.from.count)).lowercased().dropLast()))
+            }
+        }
+        var changed = false
+        for old in known.subtracting(listed).sorted() where mayBeRenamed(old) {
+            // The old path itself must lead to the repository now. A similar name is not enough.
+            let id = "local:" + RepoLocation.canonicalLocalPath(String(old.dropFirst("local:".count)))
+            guard new.remove(id) != nil else { continue }
+            replaceRepositoryID(old, with: id)
+            changed = true
+        }
+        if changed { persist() }
+    }
+
+    private func isUnresponsive(_ repo: RepoRecord) -> Bool { repo.sourceIDs.isSubset(of: unresponsiveSources) }
+
+    /// Checks local repositories again after the user worked in another app or the Mac woke up.
+    public func refreshLocal() async {
+        guard started, !isRefreshing, Date().timeIntervalSince(lastLocalCheck) > 10 else { return }
+        lastLocalCheck = Date()
+        // Finds new repositories, and disks that stopped answering while the Mac slept.
+        await rescan()
+        guard !isRefreshing else { return }
+        // A command on a dead disk may never end and would keep its place in the queue.
+        let ids = repos.filter { if case .local = $0.location.source { !isUnresponsive($0) } else { false } }.map(\.id)
+        await withTaskGroup(of: Void.self) { group in
+            for id in ids { group.addTask { await self.refresh(id, fetch: false, automatic: true) } }
+        }
+    }
+
+    public func refreshAll(fetch: Bool = true, automatic: Bool = false) async {
         guard !isRefreshing else { return }
         isRefreshing = true
+        let started = Date()
         let scannedSources = sources
         await rescan()
-        let ids = repos.map(\.id)
+        let ids = repos.filter { !isUnresponsive($0) }.map(\.id)
         await withTaskGroup(of: Void.self) { group in
             var next = 0
             for _ in 0..<min(4, ids.count) {
                 let id = ids[next]
                 next += 1
-                group.addTask { await self.refresh(id, fetch: fetch) }
+                group.addTask { await self.refresh(id, fetch: fetch, automatic: automatic, roundStart: started) }
             }
             while await group.next() != nil {
                 if next < ids.count {
                     let id = ids[next]
                     next += 1
-                    group.addTask { await self.refresh(id, fetch: fetch) }
+                    group.addTask { await self.refresh(id, fetch: fetch, automatic: automatic, roundStart: started) }
                 }
             }
         }
         isRefreshing = false
         // Include sources added while the discovery pass was in progress.
-        if sources != scannedSources { await refreshAll(fetch: fetch) }
+        if sources != scannedSources { await refreshAll(fetch: fetch, automatic: automatic) }
     }
 
-    public func refresh(_ id: String, fetch: Bool = true) async {
-        guard !busy.contains(id), let repo = repos.first(where: { $0.id == id }) else { return }
+    public func refreshSelected() async {
+        let started = Date()
+        await withTaskGroup(of: Void.self) { group in
+            for id in selection { group.addTask { await self.refresh(id, roundStart: started) } }
+        }
+    }
+
+    /// `automatic` marks work the user did not ask for: it shows no progress and may skip the fetch.
+    /// `roundStart` is set when this is one of several: a host that refuses one, or does not answer, is not asked for the rest.
+    public func refresh(_ id: String, fetch: Bool = true, automatic: Bool = false, roundStart: Date? = nil) async {
+        var waitingSince: Date?
+        // Such a check keeps the repository busy; a fetch asked for meanwhile must not get lost.
+        while fetch, checksWithoutFetch[id] != nil {
+            waitingSince = waitingSince ?? Date()
+            if !automatic { quiet.remove(id) }
+            await withCheckedContinuation { checksWithoutFetch[id, default: []].append($0) }
+        }
+        guard !busy.contains(id), var repo = repos.first(where: { $0.id == id }) else { return }
+        if isUnresponsive(repo) {
+            await rescan()
+            guard !busy.contains(id), let current = repos.first(where: { $0.id == id }), !isUnresponsive(current) else { return }
+            repo = current
+        }
         busy.insert(id)
+        if automatic && repo.status.isLoaded { quiet.insert(id) }
+        if automatic || !fetch { checksWithoutFetch[id] = [] }
         await limiter.acquire()
+        // The source may have been removed while this waited for its turn.
+        guard let current = repos.first(where: { $0.id == id }) else {
+            await limiter.release()
+            endRefresh(id)
+            return
+        }
+        repo = current
         let service = serviceFactory(repo.location)
         var lastFetch = repo.status.lastFetch
-        var error: String?
-        if fetch {
+        let endpoint = Self.endpoint(repo)
+        // Every further failed sign-in brings a lockout closer, also those for other repositories on that host.
+        // A repository that was never checked is tried once, for example one the user has just added.
+        let paused = automatic && (repo.status.isLoaded || repo.status.error != nil)
+        // A refusal that arrived while this waited is recent enough: asking again would be one more failed sign-in.
+        let refused = refusal(by: endpoint, since: paused ? .distantPast : roundStart ?? waitingSince)
+        let noAnswer = refused == nil ? missingAnswer(from: endpoint, since: roundStart) : nil
+        var unreachable = refused != nil || noAnswer != nil
+        if !unreachable && fetch && !(automatic && skipsAutomaticFetch(id)) {
+            stopWaiting(for: id)
             let result = await service.fetch()
-            if result.succeeded { lastFetch = Date() } else { error = result.failureMessage }
+            if result.succeeded {
+                lastFetch = Date()
+                fetchFailures[id] = nil
+            } else {
+                // ssh itself failed: asking the same host for its status would only wait once more.
+                unreachable = endpoint != nil && result.exitCode == 255
+                recordFetchFailure(result.failureMessage, for: id, endpoint: unreachable ? endpoint : nil)
+                if unreachable { recordMissingAnswer(result.failureMessage, from: endpoint) }
+            }
         }
-        let snapshot = await service.snapshot(lastFetch: lastFetch, operationError: error)
+        var error = Self.explanation(refused ?? fetchFailures[id])
+        if let noAnswer {
+            // As in a check of its own: keep only a failure that is not about reaching the host.
+            error = [fetchFailures[id]?.endpoint == nil ? error : nil, noAnswer].compactMap { $0 }.joined(separator: "\n")
+        }
+        var snapshot: RepoSnapshot
+        if unreachable {
+            var status = RepoStatus()
+            status.error = error
+            snapshot = RepoSnapshot(status: status, commits: [])
+        } else {
+            // An old failure to reach the host says nothing any more once the host answers.
+            if fetchFailures[id]?.endpoint != nil { error = nil }
+            snapshot = await service.snapshot(lastFetch: lastFetch, operationError: error)
+            if let endpoint {
+                if snapshot.status.isLoaded {
+                    fetchFailures = fetchFailures.filter { $0.value.endpoint != endpoint }
+                    unreachableHosts[endpoint] = nil
+                } else if let message = snapshot.connectionFailure {
+                    if GitErrorSummary.isSignInFailure(message) {
+                        recordFetchFailure(message, for: id, endpoint: endpoint)
+                        snapshot.status.error = Self.explanation(fetchFailures[id]) ?? message
+                    } else { recordMissingAnswer(message, from: endpoint) }
+                }
+            }
+        }
+        if let failure = syncFailures[id], snapshot.status.isLoaded {
+            // Keep the reason of a failed Sync until it is resolved or no longer applies.
+            let pushedElsewhere = snapshot.status.upstream == nil && !snapshot.commits.isEmpty
+                && !snapshot.commits.contains(where: \.isUnpushed)
+            let resolved = snapshot.status.branch != failure.branch || pushedElsewhere
+                || (failure.isDivergence && snapshot.status.upstream != nil && !snapshot.status.upstreamGone && snapshot.status.behind == 0)
+                || (snapshot.status.upstream != nil && !snapshot.status.upstreamGone
+                    && snapshot.status.ahead == 0 && snapshot.status.behind == 0)
+            if resolved { syncFailures[id] = nil }
+            else if error == nil {
+                snapshot.status.error = [failure.message, snapshot.status.error].compactMap { $0 }.joined(separator: "\n")
+            }
+        }
         apply(snapshot, to: id)
         await limiter.release()
-        busy.remove(id)
+        endRefresh(id)
     }
 
-    public func sync(_ id: String) async {
+    private func endRefresh(_ id: String) {
+        busy.remove(id)
+        quiet.remove(id)
+        stopWaiting(for: id)
+    }
+
+    private func stopWaiting(for id: String) {
+        for waiting in checksWithoutFetch.removeValue(forKey: id) ?? [] { waiting.resume() }
+    }
+
+    private static func explanation(_ failure: FetchFailure?) -> String? {
+        failure.map { $0.isSignIn ? $0.message + "\nGit Manager will not try again by itself. Refresh this repository to try again." : $0.message }
+    }
+
+    /// Two ports on one host can be different machines with different keys.
+    private static func endpoint(_ repo: RepoRecord) -> String? {
+        guard case .remote(let remote) = repo.location.source else { return nil }
+        return remote.host + " " + (remote.port.map(String.init) ?? "")
+    }
+
+    private func refusal(by endpoint: String?, since date: Date?) -> FetchFailure? {
+        guard let endpoint, let date else { return nil }
+        return fetchFailures.values.first { $0.isSignIn && $0.endpoint == endpoint && $0.date >= date }
+    }
+
+    private func missingAnswer(from endpoint: String?, since roundStart: Date?) -> String? {
+        guard let endpoint, let roundStart, let host = unreachableHosts[endpoint], host.date >= roundStart else { return nil }
+        return host.message
+    }
+
+    private func recordMissingAnswer(_ message: String, from endpoint: String?) {
+        guard let endpoint, GitErrorSummary.isMissingAnswer(message) else { return }
+        unreachableHosts[endpoint] = (message, Date())
+    }
+
+    private func skipsAutomaticFetch(_ id: String) -> Bool {
+        guard var failure = fetchFailures[id] else { return false }
+        if failure.isSignIn { return true }
+        guard failure.roundsToSkip > 0 else { return false }
+        failure.roundsToSkip -= 1
+        fetchFailures[id] = failure
+        return true
+    }
+
+    private func recordFetchFailure(_ message: String, for id: String, endpoint: String?) {
+        guard repos.contains(where: { $0.id == id }) else { return } // Removed while this ran.
+        let count = (fetchFailures[id]?.count ?? 0) + 1
+        // The first failure is retried at once, then after 1, 3 and at most 7 skipped rounds, or about two hours.
+        let rounds = min((1 << min(count - 1, 3)) - 1, 120 / settings.validatedInterval)
+        fetchFailures[id] = FetchFailure(message: message, count: count, roundsToSkip: rounds,
+                                         isSignIn: GitErrorSummary.isSignInFailure(message), endpoint: endpoint)
+    }
+
+    /// `roundStart` is set when several repositories are synced together.
+    public func sync(_ id: String, roundStart: Date? = nil) async {
         guard !busy.contains(id), let repo = repos.first(where: { $0.id == id }), repo.status.canSync else { return }
         busy.insert(id)
         syncing.insert(id)
         await limiter.acquire()
-        let outcome = await serviceFactory(repo.location).sync(lastFetch: repo.status.lastFetch)
+        // The source may have been removed while this waited for its turn.
+        guard repos.contains(where: { $0.id == id }) else {
+            await limiter.release()
+            syncing.remove(id)
+            busy.remove(id)
+            return
+        }
+        let endpoint = Self.endpoint(repo)
+        if let refused = refusal(by: endpoint, since: roundStart) {
+            var status = RepoStatus()
+            status.error = Self.explanation(refused)
+            apply(RepoSnapshot(status: status, commits: []), to: id)
+            await limiter.release()
+            syncing.remove(id)
+            busy.remove(id)
+            return
+        }
+        let outcome = await serviceFactory(repo.location).sync(lastFetch: repo.status.lastFetch, displayed: repo.status)
+        let isListed = repos.contains { $0.id == id }
+        if let message = outcome.snapshot.connectionFailure, GitErrorSummary.isSignInFailure(message) {
+            recordFetchFailure(message, for: id, endpoint: endpoint)
+        } else if let endpoint, outcome.snapshot.status.isLoaded {
+            fetchFailures = fetchFailures.filter { $0.value.endpoint != endpoint }
+            unreachableHosts[endpoint] = nil
+        }
+        syncFailures[id] = outcome.result.succeeded || !isListed
+            ? nil : SyncFailure(branch: repo.status.branch, message: "The last Sync failed.\n" + outcome.result.failureMessage)
+        if outcome.result.succeeded { fetchFailures[id] = nil }
         apply(outcome.snapshot, to: id)
         await limiter.release()
         syncing.remove(id)
@@ -529,14 +929,19 @@ public final class AppModel {
             persist()
         }
         let result = await openEditor(repo.location, editor)
-        if !result.succeeded, let index = repos.firstIndex(where: { $0.id == id }) {
-            repos[index].status.error = result.failureMessage
-        }
+        if !result.succeeded { message = "Could not open \(repo.location.name) in \(editor.name). \(result.failureMessage)" }
     }
 
     private func apply(_ snapshot: RepoSnapshot, to id: String) {
         guard let index = repos.firstIndex(where: { $0.id == id }) else { return }
-        repos[index].status = snapshot.status
-        repos[index].commits = snapshot.commits
+        guard snapshot.status.isLoaded || !repos[index].status.isLoaded else {
+            // Keep what was known; a failed check says nothing about the branch or its commits.
+            repos[index].status.isStale = true
+            repos[index].status.error = snapshot.status.error
+            return
+        }
+        // Unchanged values would still redraw the whole list.
+        if repos[index].status != snapshot.status { repos[index].status = snapshot.status }
+        if repos[index].commits != snapshot.commits { repos[index].commits = snapshot.commits }
     }
 }

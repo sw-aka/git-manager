@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Refuse a release version that is malformed or not higher than every release.
+"""Refuse a release version that is malformed, 0.0.0 or not higher than every release.
 
 Usage: check-version.py MAJOR.MINOR.PATCH < existing-tag-names
 """
@@ -19,6 +19,8 @@ def check(requested, tags):
     wanted = parse(requested)
     if wanted is None:
         raise SystemExit(f"A version is MAJOR.MINOR.PATCH, for example 1.0.0, not {requested!r}.")
+    if wanted == (0, 0, 0):
+        raise SystemExit("0.0.0 marks an app built from source; choose a higher version.")
     released = [version for version in (parse(tag[1:]) for tag in tags if tag.startswith("v")) if version]
     if released and wanted <= max(released):
         latest = ".".join(str(part) for part in max(released))

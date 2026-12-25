@@ -11,6 +11,7 @@ public struct ScanResult: Sendable {
 }
 
 public struct Scanner: Sendable {
+    static let maximumDepth = 2
     public init() {}
 
     public func repositories(in path: String) throws -> [String] {
@@ -37,7 +38,7 @@ public struct Scanner: Sendable {
             repositories.append(directory.path)
             return
         }
-        guard depth < 2 else { return }
+        guard depth < Self.maximumDepth else { return }
         let children: [URL]
         do {
             children = try FileManager.default.contentsOfDirectory(

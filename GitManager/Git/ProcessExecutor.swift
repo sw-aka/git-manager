@@ -17,7 +17,8 @@ public struct CommandResult: Equatable, Sendable {
     public var truncated = false
     public var succeeded: Bool { exitCode == 0 && !timedOut }
     public var failureMessage: String {
-        let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+        let detail = stderr.trimmingCharacters(in: .whitespacesAndNewlines).keepingBothEnds()
+            .writingOutHiddenCharacters(keepingLines: true)
         if timedOut { return "Command timed out.\(detail.isEmpty ? "" : "\n" + detail)" }
         return detail.isEmpty ? "Command failed (exit \(exitCode))." : detail
     }
@@ -25,7 +26,7 @@ public struct CommandResult: Equatable, Sendable {
 
 // The descriptor lock serializes every read/poll/close. The state lock lets the
 // executor request a stop even when the drain is polling or continuously reading.
-private final class CapturedStream: @unchecked Sendable {
+final class CapturedStream: @unchecked Sendable {
     let pipe = Pipe()
     private let descriptorLock = NSLock()
     private let stateLock = NSLock()
@@ -34,6 +35,9 @@ private final class CapturedStream: @unchecked Sendable {
     private var finishDeadline: DispatchTime?
     private var data = Data()
     private var truncated = false
+    // Everything the command wrote has been read. Otherwise the output is reported
+    // as truncated: an unread status must never look like a clean repository.
+    private var complete = false
 
     private enum ReadStep { case bytes(Int), idle, retry, end }
 
@@ -44,6 +48,7 @@ private final class CapturedStream: @unchecked Sendable {
         descriptorLock.withLock {
             guard !closed else { return }
             closed = true
+            stateLock.withLock { if !complete { truncated = true } }
             try? pipe.fileHandleForReading.close()
         }
     }
@@ -59,6 +64,8 @@ private final class CapturedStream: @unchecked Sendable {
         guard prepared else { return }
         var buffer = [UInt8](repeating: 0, count: 16384)
         while !stateLock.withLock({ stopRequested || finishDeadline.map { DispatchTime.now() >= $0 } == true }) {
+            // Checked before reading: only an empty pipe after the command ended means nothing is left.
+            let ended = stateLock.withLock { finishDeadline != nil }
             switch read(into: &buffer) {
             case .bytes(let count):
                 stateLock.withLock {
@@ -70,7 +77,10 @@ private final class CapturedStream: @unchecked Sendable {
                 // Keep reading/discarding excess bytes so the child cannot block
                 // on a full pipe. Check the total grace deadline on EVERY read.
             case .idle:
-                if stateLock.withLock({ finishDeadline != nil || stopRequested }) { return }
+                if ended {
+                    stateLock.withLock { complete = true }
+                    return
+                }
                 descriptorLock.withLock {
                     guard !closed else { return }
                     var pending = pollfd(fd: pipe.fileHandleForReading.fileDescriptor,
@@ -78,7 +88,9 @@ private final class CapturedStream: @unchecked Sendable {
                     _ = poll(&pending, 1, 50)
                 }
             case .retry: continue
-            case .end: return
+            case .end:
+                stateLock.withLock { complete = true }
+                return
             }
         }
     }
@@ -144,6 +156,8 @@ struct ProcessExecutor: Sendable {
     private struct ActiveGroups {
         var groups: [pid_t: CommandInvocation] = [:]
         var refusesMerges = false
+        /// Killed, but still held by the system, for example by a disk that does not answer.
+        var unreaped: Set<pid_t> = []
         var shuttingDown = false
         var isMerging: Bool { groups.values.contains(where: \.writesFiles) }
     }
@@ -154,7 +168,18 @@ struct ProcessExecutor: Sendable {
         self.environment = environment
     }
 
-    static let userEnvironment = ProcessInfo.processInfo.environment
+    static let userEnvironment = withToolDirectories(ProcessInfo.processInfo.environment)
+    static let toolDirectories = ["/opt/homebrew/bin", "/usr/local/bin"]
+
+    /// Apps opened from Finder get a PATH without Homebrew. Git then cannot find
+    /// git-lfs, stops a pull half-way and leaves the changed files behind.
+    static func withToolDirectories(_ inherited: [String: String]) -> [String: String] {
+        var environment = inherited
+        var directories = (inherited["PATH"] ?? "/usr/bin:/bin:/usr/sbin:/sbin").split(separator: ":").map(String.init)
+        directories += toolDirectories.filter { !directories.contains($0) }
+        environment["PATH"] = directories.joined(separator: ":")
+        return environment
+    }
 
     // Only accessed on executionQueue. Finder's missing agent variable is recovered
     // once without blocking the main actor or a Swift cooperative-pool thread.
@@ -226,6 +251,7 @@ struct ProcessExecutor: Sendable {
         let environmentValues = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
         let started: Bool = active.withLock { state in
             guard !state.shuttingDown, !(state.refusesMerges && command.writesFiles) else { return false }
+            state.unreaped = state.unreaped.filter { waitpid($0, nil, WNOHANG) == 0 }
             code = withCStringArray(argumentValues) { argv in
                 withCStringArray(environmentValues) { envp in
                     command.executable.withCString {
@@ -270,7 +296,18 @@ struct ProcessExecutor: Sendable {
                 // Always kill the group, even if its leader exited on SIGTERM.
                 kill(-pid, SIGKILL)
                 active.withLock { $0.groups[pid] = nil }
-                while waitpid(pid, &status, 0) == -1 && errno == EINTR {}
+                // Not even SIGKILL ends a process that waits for a dead disk. Waiting longer
+                // would keep this command's place in the queue for good.
+                let limit = DispatchTime.now() + 2
+                var waited = waitpid(pid, &status, WNOHANG)
+                while waited == 0 || (waited == -1 && errno == EINTR), DispatchTime.now() < limit {
+                    _ = poll(nil, 0, 10)
+                    waited = waitpid(pid, &status, WNOHANG)
+                }
+                if waited == 0 {
+                    active.withLock { _ = $0.unreaped.insert(pid) }
+                    status = SIGKILL
+                }
                 break
             }
             _ = poll(nil, 0, 10)
@@ -299,6 +336,10 @@ struct ProcessExecutor: Sendable {
             state.shuttingDown = true
             for group in state.groups.keys { kill(-group, SIGTERM) }
         }
+    }
+
+    static func waitForCommands(until deadline: Date) {
+        while active.withLock({ !$0.groups.isEmpty }), Date() < deadline { _ = poll(nil, 0, 10) }
     }
 
     /// Sends SIGKILL to every process group still running; the last step of quitting.

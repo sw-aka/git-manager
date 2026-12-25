@@ -2,7 +2,7 @@
 
 <h1 align="center">Git Manager</h1>
 
-<p align="center">See which of your Git repositories need attention, on this Mac and on machines you reach over SSH, and sync them safely.</p>
+<p align="center">See which of your Git repositories have changed files or commits to pull or push, on this Mac and over SSH, and sync them safely.</p>
 
 <p align="center"><a href="https://github.com/sw-aka/git-manager/releases/latest"><strong>Download for macOS</strong></a></p>
 
@@ -48,19 +48,19 @@ The last value must match `SIGNING_CERTIFICATE_SHA256` in [`scripts/release-iden
 
 ## Get started
 
-1. Choose **Add Local Folder** and pick a repository, or a folder that contains your projects. Git Manager finds repositories up to two levels down, skipping hidden folders and `node_modules`. Add only folders you trust: Git runs commands that a repository's own configuration names. macOS may ask for permission to read the folder.
-2. To watch a repository on another machine, choose **Add Remote Repo** and enter an SSH host (an alias from `~/.ssh/config` or `user@host`) and its path there. Paths are suggested as you type.
+1. Choose **Add Local Folder** and pick a repository, or a folder that contains your projects. Git Manager finds repositories up to two levels down, skipping hidden folders and `node_modules`. Add only folders you trust: Git runs commands that a repository's own configuration names, also in repositories added to the folder later. macOS may ask for permission to read the folder.
+2. To watch a repository on another machine, choose **Add Remote Repository** and enter an SSH host (an alias from `~/.ssh/config` or `user@host`) and its path there. Paths are suggested as you type.
 3. Select a repository to see its last 20 commits, and choose **Sync** when it has something to pull or push.
 
-Git Manager uses your existing Git and SSH setup. It cannot show password prompts, so Git and SSH must already work in Terminal without asking for one: use an SSH agent, or a credential helper for HTTPS.
+Git Manager uses your existing Git and SSH setup. It cannot show password prompts, so Git and SSH must already work in Terminal without asking for one: use an SSH agent, or a credential helper for HTTPS. If your SSH agent asks for approval, such as 1Password or a security key, automatic fetching can make it ask again and again: turn it off in Settings or choose a longer interval.
 
 ## Sync
 
-![Two commits from a teammate appear on design-tokens and Sync pulls them, then Sync pushes two local commits from atlas-web.](docs/screenshots/sync.webp)
+![Sync pulls two commits into places-api, a repository on another machine, then pushes two local commits from atlas-web.](docs/screenshots/sync.webp)
 
-Sync runs a fast-forward-only pull, checks that nothing is left unmerged, then pushes. A branch without an upstream is published to `origin`. If anything fails, Sync stops and shows the error beside the repository. When your branch and its upstream have both moved on, the pull is refused, and you decide in your editor or Terminal how to combine them.
+Sync runs a fast-forward-only pull, checks that nothing is left unmerged, then pushes. On a branch without an upstream the button reads **Publish Branch** and pushes it to `origin`, unless Git is set up to push it somewhere else. If anything fails, Sync stops and shows the error beside the repository. When your branch and its upstream have both moved on, the pull is refused, and you decide in your editor or Terminal how to combine them. Git Manager says in plain words what is wrong and what to do next, with Git's own message below it.
 
-Git Manager fetches every five minutes; change the interval in Settings. **Refresh All** fetches immediately. If a repository has too many changes to list, its count is shown as a minimum, such as `46603+`, and Sync is disabled.
+Git Manager fetches every five minutes; change the interval in Settings, or turn automatic fetching off. After a failed sign-in it leaves that repository alone until you refresh it, so that repeated attempts cannot lock you out. If an SSH host itself refuses you, this pauses every repository on that host. **Refresh All** fetches immediately. If a repository has too many changes to list, its count is shown as a minimum, such as `46603+`, and Sync is disabled.
 
 For repositories on another machine, Git runs on that machine, so that machine needs access to the Git server. Agent forwarding (`ForwardAgent yes` for that host) lets it use the keys in your agent.
 
@@ -72,9 +72,10 @@ For repositories on another machine, Git runs on that machine, so that machine n
 </picture>
 
 - **Needs attention** shows only repositories with changes, commits to sync, or errors.
+- **Filter** (⌘F) finds repositories by name, path, host or branch.
 - **New Group** creates a group. Drag repositories onto it, and drag groups into each other to nest them. Groups can mix local and remote repositories.
-- Select several repositories with ⌘ or ⇧ to move or remove them together. Removing a source stops watching it and never touches files on disk.
-- **Export / Import Setup** copies your whole watch list to another Mac as readable text. It contains paths and host names, but no credentials.
+- Select several repositories with ⌘ or ⇧ to sync, refresh, move or remove them together. Removing a source stops watching it and never touches files on disk.
+- **File > Export / Import Setup** copies your whole watch list to another Mac as readable text. It contains paths and host names, but no credentials. Import only a setup file you trust.
 
 ## Editors
 
@@ -86,9 +87,17 @@ Git Manager checks GitHub for a new version once a day and tells you when there 
 
 ## Uninstall
 
-Quit Git Manager with ⌘Q and move it from Applications to the Trash. To remove its data as well, delete `~/Library/Application Support/GitManager` and `~/Library/Preferences/com.alldeploy.gitmanager.plist`.
+Quit Git Manager with ⌘Q and move it from Applications to the Trash. To remove its data as well, delete these; some may not exist on your Mac:
 
-Closing the window keeps the app in the menu bar. Quitting stops it, including its SSH connections.
+- `~/Library/Application Support/GitManager`: your list of repositories and the settings
+- `~/Library/Preferences/com.alldeploy.gitmanager.plist`: window and update preferences
+- `~/Library/Caches/com.alldeploy.gitmanager`: downloaded updates
+- `~/Library/HTTPStorages/com.alldeploy.gitmanager`: network data macOS keeps for update checks
+- `~/Library/Saved Application State/com.alldeploy.gitmanager.savedState`: window state macOS keeps
+
+To keep the data somewhere else, for example to try the app with a separate list, quit it and start it from Terminal with `GIT_MANAGER_DATA_DIR` set to a folder: `open --env GIT_MANAGER_DATA_DIR="$HOME/git-manager-test" -a GitManager`.
+
+Closing the window keeps the app in the menu bar. Quitting stops it, including its SSH connections. If Sync is writing files at that moment, Git Manager waits for it, and offers to quit anyway.
 
 ## Privacy
 

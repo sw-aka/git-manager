@@ -1,6 +1,10 @@
 import Foundation
 
 public struct RepoStatus: Equatable, Sendable {
+    /// False until Git has reported a branch.
+    public var isLoaded = false
+    /// The last check failed; the other values are from the check before it.
+    public var isStale = false
     public var branch = "unknown"
     public var upstream: String?
     public var upstreamGone = false
@@ -18,15 +22,16 @@ public struct RepoStatus: Equatable, Sendable {
     public init() {}
 
     public var canSync: Bool {
-        !dirtyCountIsLowerBound && !isDetached && branch != "unknown" && !isUnborn && (upstream != nil || hasOrigin)
+        isLoaded && !isStale && !dirtyCountIsLowerBound && unmergedCount == 0 && !isDetached && !isUnborn && (upstream != nil || hasOrigin)
     }
     public var dirtyCountText: String { String(dirtyCount) + (dirtyCountIsLowerBound ? "+" : "") }
     public var needsSync: Bool { ahead > 0 || behind > 0 || (upstream == nil && canSync) }
     public var needsAttention: Bool { needsSync || dirtyCount > 0 || dirtyCountIsLowerBound || error != nil || upstreamGone }
     public var badge: String {
-        if isDetached { return "detached" }
-        if upstream == nil { return "no upstream" }
-        if upstreamGone { return "upstream gone" }
+        if !isLoaded { return error == nil ? "not checked" : "check failed" }
+        if isDetached { return "no branch" }
+        if upstream == nil { return "not published" }
+        if upstreamGone { return "remote branch missing" }
         return "↓\(behind) ↑\(ahead)"
     }
 }

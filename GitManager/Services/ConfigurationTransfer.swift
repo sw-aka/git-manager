@@ -18,13 +18,19 @@ public enum ConfigurationTransfer {
             ungrouped: order.filter { state.organization.groupByRepository[$0] == nil },
             ungroupedExpanded: state.organization.ungroupedExpanded,
             fetchIntervalMinutes: state.settings.validatedInterval,
+            fetchesAutomatically: state.settings.fetchesAutomatically,
             repositoryEditors: state.settings.repositoryEditors)
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
         return String(decoding: try encoder.encode(document), as: UTF8.self) + "\n"
     }
 
-    public static func parse(_ text: String) throws -> StoredState {
+    /// `settings` fills in what older setups do not contain.
+    public static func parse(_ text: String, current settings: AppSettings = AppSettings()) throws -> StoredState {
+        // First, because a newer document may not decode at all.
+        if let header = try? JSONDecoder().decode(Header.self, from: Data(text.utf8)), header.format == "git-manager", header.version > 1 {
+            throw ValidationError.message("This setup was exported by a newer version of Git Manager. Update the app to import it.")
+        }
         let document: Document
         do { document = try JSONDecoder().decode(Document.self, from: Data(text.utf8)) }
         catch {
@@ -35,7 +41,7 @@ public enum ConfigurationTransfer {
         }
         let sources = try document.sources.map { try $0.source() }
         guard Set(sources.map(\.id)).count == sources.count else {
-            throw ValidationError.message("Each source must have a unique ID.")
+            throw ValidationError.message("This setup lists the same folder or repository entry twice (duplicate id).")
         }
         let groups = document.groups.map { RepoGroup(id: $0.id, name: $0.name, parentID: $0.parentID, isExpanded: $0.isExpanded) }
         var order: [String] = []
@@ -51,7 +57,7 @@ public enum ConfigurationTransfer {
         let organization = RepoOrganization(groups: groups, repositoryOrder: order, groupByRepository: membership,
                                             ungroupedExpanded: document.ungroupedExpanded)
         guard organization.normalized == organization else {
-            throw ValidationError.message("Groups must have unique IDs, existing parents, and no cycles.")
+            throw ValidationError.message("The groups in this setup do not fit together (duplicate id, missing parent, or a group inside itself). Export it again.")
         }
         for group in groups {
             guard !group.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
@@ -64,9 +70,12 @@ public enum ConfigurationTransfer {
         }
         return StoredState(sources: sources,
                            settings: AppSettings(fetchIntervalMinutes: document.fetchIntervalMinutes,
+                                                 fetchesAutomatically: document.fetchesAutomatically ?? settings.fetchesAutomatically,
                                                  repositoryEditors: document.repositoryEditors),
                            organization: organization)
     }
+
+    private struct Header: Decodable { let format: String, version: Int }
 
     private struct Document: Codable {
         let format: String
@@ -76,6 +85,8 @@ public enum ConfigurationTransfer {
         let ungrouped: [String]
         let ungroupedExpanded: Bool
         let fetchIntervalMinutes: Int
+        /// Missing in setups exported before 1.0.
+        let fetchesAutomatically: Bool?
         let repositoryEditors: [String: RepositoryEditor]
     }
 
