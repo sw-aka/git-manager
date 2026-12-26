@@ -28,18 +28,24 @@ public struct CommandResult: Equatable, Sendable {
 // executor request a stop even when the drain is polling or continuously reading.
 final class CapturedStream: @unchecked Sendable {
     let pipe = Pipe()
+    /// Of messages, the last lines matter most: they say what failed.
+    private let keepsEnd: Bool
     private let descriptorLock = NSLock()
     private let stateLock = NSLock()
     private var closed = false
     private var stopRequested = false
     private var finishDeadline: DispatchTime?
     private var data = Data()
+    private var end = Data()
+    private static let endLength = 64 * 1024
     private var truncated = false
     // Everything the command wrote has been read. Otherwise the output is reported
     // as truncated: an unread status must never look like a clean repository.
     private var complete = false
 
     private enum ReadStep { case bytes(Int), idle, retry, end }
+
+    init(keepsEnd: Bool = false) { self.keepsEnd = keepsEnd }
 
     func finish(at deadline: DispatchTime) { stateLock.withLock { finishDeadline = deadline } }
 
@@ -72,7 +78,11 @@ final class CapturedStream: @unchecked Sendable {
                     guard !stopRequested else { return }
                     let kept = min(count, ProcessExecutor.maximumCapturedBytes - data.count)
                     if kept > 0 { data.append(buffer, count: kept) }
-                    if kept < count { truncated = true }
+                    guard kept < count else { return }
+                    truncated = true
+                    guard keepsEnd else { return }
+                    end.append(contentsOf: buffer[max(kept, 0)..<count])
+                    if end.count > 4 * Self.endLength { end = Data(end.suffix(Self.endLength)) }
                 }
                 // Keep reading/discarding excess bytes so the child cannot block
                 // on a full pipe. Check the total grace deadline on EVERY read.
@@ -110,8 +120,10 @@ final class CapturedStream: @unchecked Sendable {
         stateLock.withLock {
             if !truncated { return String(decoding: data, as: UTF8.self) }
             let marker = Data(ProcessExecutor.truncationMarker.utf8)
-            var marked = Data(data.prefix(ProcessExecutor.maximumCapturedBytes - marker.count))
+            let end = end.suffix(Self.endLength)
+            var marked = Data(data.prefix(ProcessExecutor.maximumCapturedBytes - marker.count - end.count))
             marked.append(marker)
+            marked.append(end)
             return String(decoding: marked, as: UTF8.self)
         }
     }
@@ -121,7 +133,7 @@ final class CapturedStream: @unchecked Sendable {
 
 private final class ProcessCapture: Sendable {
     private let outputStream = CapturedStream()
-    private let errorStream = CapturedStream()
+    private let errorStream = CapturedStream(keepsEnd: true)
     var stdout: Pipe { outputStream.pipe }
     var stderr: Pipe { errorStream.pipe }
 
@@ -249,7 +261,7 @@ struct ProcessExecutor: Sendable {
         var pid: pid_t = 0
         let argumentValues = [command.executable] + command.arguments
         let environmentValues = environment.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)" }
-        let started: Bool = active.withLock { state in
+        let isAllowed: Bool = active.withLock { state in
             guard !state.shuttingDown, !(state.refusesMerges && command.writesFiles) else { return false }
             state.unreaped = state.unreaped.filter { waitpid($0, nil, WNOHANG) == 0 }
             code = withCStringArray(argumentValues) { argv in
@@ -262,7 +274,7 @@ struct ProcessExecutor: Sendable {
             if code == 0 { state.groups[pid] = command }
             return true
         }
-        guard started else { return CommandResult(stdout: "", stderr: shutdownMessage, exitCode: -1) }
+        guard isAllowed else { return CommandResult(stdout: "", stderr: shutdownMessage, exitCode: -1) }
         guard code == 0 else { return spawnFailure(code) }
         // The parent must close its write ends so normal child exit produces EOF.
         try? capture.stdout.fileHandleForWriting.close()
@@ -271,7 +283,7 @@ struct ProcessExecutor: Sendable {
         DispatchQueue.global(qos: .utility).async(group: drains) { capture.drainOutput() }
         DispatchQueue.global(qos: .utility).async(group: drains) { capture.drainError() }
 
-        let deadline = DispatchTime.now() + max(0, timeout)
+        let started = DispatchTime.now(), deadline = started + max(0, timeout)
         var status: Int32 = 0
         var timedOut = false
         while true {
@@ -310,12 +322,14 @@ struct ProcessExecutor: Sendable {
                 }
                 break
             }
-            _ = poll(nil, 0, 10)
+            // Most commands end at once; looking less often at long ones lets the Mac rest.
+            _ = poll(nil, 0, DispatchTime.now() < started + 1 ? 10 : 50)
         }
         capture.finishAndWait(for: drains)
         let (stdout, stderr) = capture.strings()
         let signal = status & 0x7f
-        let exitCode = signal == 0 ? (status >> 8) & 0xff : signal
+        // As in a shell: a plain 1 means to callers that a Git setting is absent.
+        let exitCode = signal == 0 ? (status >> 8) & 0xff : 128 + signal
         return CommandResult(stdout: stdout, stderr: stderr, exitCode: exitCode, timedOut: timedOut, truncated: capture.wasTruncated)
     }
 

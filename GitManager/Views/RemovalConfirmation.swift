@@ -11,7 +11,7 @@ struct RemovalConfirmation {
     let isBulk: Bool
     var requiresReconfirmation = false
 
-    var message: String {
+    var question: String {
         let prompt: String
         if !isBulk, let entry = plan.entries.first, plan.entries.count == 1 {
             switch entry.source {
@@ -25,7 +25,7 @@ struct RemovalConfirmation {
         } else {
             prompt = "Stop watching \(plan.entries.count) sources (\(repositories(plan.repositoryCount)))?"
         }
-        return prompt + " Files on disk are not changed."
+        return prompt
     }
 }
 
@@ -38,7 +38,9 @@ struct RemovalConfirmationSheet: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            Text(confirmation.message).font(.headline)
+            // A long path must not push out the sentence below it; the list shows the whole path.
+            Text(confirmation.question).font(.headline).lineLimit(3).truncationMode(.middle)
+            Text("Files on disk are not changed.").font(.headline).fixedSize(horizontal: false, vertical: true)
             if confirmation.requiresReconfirmation {
                 Text("The repositories changed while this was open. Please confirm again.")
                     .foregroundStyle(Color.quiet)
@@ -68,7 +70,7 @@ struct RemovalConfirmationSheet: View {
             }
         }
         .padding(20)
-        .frame(width: 540, height: confirmation.plan.entries.count > 2 ? 380 : 290)
+        .frame(width: 540, height: confirmation.plan.entries.count > 2 ? 400 : 310)
         .onExitCommand(perform: cancel)
     }
 

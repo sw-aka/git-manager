@@ -7,11 +7,62 @@ public struct RepoSnapshot: Sendable {
     var head: String?
     /// SSH itself failed, so nothing on the repository's machine was reached.
     var connectionFailure: String?
+    /// Submodules that are not at the commit recorded for them.
+    var movedSubmodules: Set<String> = []
+    /// Submodules in the index that differ from the last commit.
+    var stagedSubmodules: [String] = []
 }
 
 public struct SyncOutcome: Sendable {
     public let result: CommandResult
     public let snapshot: RepoSnapshot
+}
+
+// Git compares names as bytes. Swift finds two encodings of one letter equal, and does not see a prefix that is
+// followed by a combining mark.
+private func same(_ one: String?, _ other: String?) -> Bool { one.map { Array($0.utf8) } == other.map { Array($0.utf8) } }
+private extension String {
+    func begins(with prefix: String) -> Bool { utf8.starts(with: prefix.utf8) }
+    func removing(prefix: String) -> String { String(decoding: utf8.dropFirst(prefix.utf8.count), as: UTF8.self) }
+}
+
+/// Git settings by their exact names.
+private struct Settings {
+    private var values: [[UInt8]: [String]] = [:]
+    subscript(name: String) -> [String]? { values[Array(name.utf8)] }
+    mutating func add(_ value: String, to name: String) { values[Array(name.utf8), default: []].append(value) }
+    /// The values of `start.NAME.end` for every NAME.
+    func all(_ start: String, _ end: String) -> [(name: String, values: [String])] {
+        let start = Array((start + ".").utf8), end = Array(("." + end).utf8)
+        return values.compactMap { key, set in
+            guard key.count >= start.count + end.count, key.starts(with: start), key.suffix(end.count).elementsEqual(end) else { return nil }
+            return (String(decoding: key[start.count..<(key.count - end.count)], as: UTF8.self), set)
+        }
+    }
+    func isOff(_ name: String) -> Bool { self[name]?.last.map(Self.isOff) ?? false }
+    static func isOff(_ value: String) -> Bool { ["false", "no", "off", "0", ""].contains(value.lowercased()) }
+}
+
+private struct Refspec {
+    let text: String, source: String, destination: String?
+    let isForced: Bool, isNegative: Bool
+
+    init(_ text: String) {
+        self.text = text
+        isForced = text.begins(with: "+")
+        isNegative = text.begins(with: "^")
+        let body = text.utf8.dropFirst(isForced || isNegative ? 1 : 0)
+        let colon = body.lastIndex(of: UInt8(ascii: ":"))
+        source = String(decoding: body[..<(colon ?? body.endIndex)], as: UTF8.self)
+        destination = colon.map { String(decoding: body[body.index(after: $0)...], as: UTF8.self) }
+    }
+    /// The full name of what a fetch writes here, if anything.
+    var written: String? {
+        guard !isNegative, let name = destination, !name.isEmpty else { return nil }
+        if name.begins(with: "refs/") { return name }
+        return ["heads/", "tags/", "remotes/"].contains { name.begins(with: $0) } ? "refs/" + name : "refs/heads/" + name
+    }
+    var writesTrackingBranches: Bool { written?.begins(with: "refs/remotes/") ?? false }
 }
 
 public struct RepoService: Sendable {
@@ -21,7 +72,9 @@ public struct RepoService: Sendable {
     private static let fetchTimeout: TimeInterval = 600
     // Killing a merge while it writes files leaves them behind and blocks every later Sync.
     private static let syncTimeout: TimeInterval = 1800
-    private static let statusArguments = ["status", "--porcelain=v2", "--branch", "--untracked-files=all", "-z"]
+    private static let statusArguments = ["status", "--porcelain=v2", "--branch", "--untracked-files=all", findRenames, "-z"]
+    // Comparing contents to find renamed files that were also edited would download them in a partial clone.
+    private static let findRenames = "--find-renames=100%"
     private static let incompleteStatusMessage = "There are too many changed files to list, so Git Manager cannot check them for conflicts and Sync is off. Commit them, or add generated files to .gitignore, then refresh."
 
     init(runner: any GitRunner) { self.runner = runner }
@@ -34,8 +87,12 @@ public struct RepoService: Sendable {
         }
     }
 
+    private func runStatus() async -> CommandResult {
+        await run(Self.statusArguments, newer: [Self.findRenames], timeout: 15)
+    }
+
     public func snapshot(lastFetch: Date? = nil, operationError: String? = nil) async -> RepoSnapshot {
-        let result = await runner.run(args: Self.statusArguments, timeout: 15)
+        let result = await runStatus()
         guard result.succeeded else {
             var status = RepoStatus()
             status.lastFetch = lastFetch
@@ -44,9 +101,23 @@ public struct RepoService: Sendable {
         }
         var status = GitParser.status(result.stdout, truncated: result.truncated)
         status.lastFetch = lastFetch
-        var errors = [operationError].compactMap { $0 }
+        var errors = [operationError, status.error].compactMap { $0 }
         if result.truncated { errors.append(Self.incompleteStatusMessage) }
-        let remotes = await runner.run(args: ["remote"], timeout: 15)
+        // With --git-dir, this fails where Git would answer for the repository around a damaged one.
+        var remotes = await runner.run(args: ["--git-dir=.git", "remote"], timeout: 15)
+        if remotes.exitCode == 128, !remotes.timedOut, remotes.stderr.contains("not a git repository") {
+            switch await outerRepository() {
+            case .damaged:
+                status = RepoStatus()
+                status.lastFetch = lastFetch
+                // The fetch before this may have failed for the same reason.
+                let isKnown = operationError?.begins(with: Self.damagedMessage) ?? false
+                status.error = isKnown ? operationError : [operationError, Self.damagedMessage].compactMap { $0 }.joined(separator: "\n")
+                return RepoSnapshot(status: status, commits: [])
+            case .failure(let result): remotes = result
+            case .subfolder: remotes = await runner.run(args: ["remote"], timeout: 15)
+            }
+        }
         if remotes.succeeded {
             status.hasOrigin = remotes.stdout.split(separator: "\n").contains("origin")
         } else { errors.append(remotes.failureMessage) }
@@ -72,7 +143,21 @@ public struct RepoService: Sendable {
             else { errors.append(log.failureMessage) }
         }
         status.error = errors.isEmpty ? nil : errors.joined(separator: "\n")
-        return RepoSnapshot(status: status, commits: commits, head: Self.head(inStatus: result.stdout))
+        return RepoSnapshot(status: status, commits: commits, head: Self.head(inStatus: result.stdout),
+                            movedSubmodules: Self.movedSubmodules(inStatus: result.stdout),
+                            stagedSubmodules: Self.stagedSubmodules(inStatus: result.stdout))
+    }
+
+    /// The whole subject of a commit whose list entry was cut off, or nil when that entry is complete.
+    public func cutOffSubject(of commit: Commit) async -> String? {
+        commit.subject.unicodeScalars.count > GitParser.maximumTextLength ? await subject(of: commit.hash) : nil
+    }
+
+    /// The whole subject of a commit. The list keeps only its beginning.
+    func subject(of commit: String) async -> String? {
+        guard Self.isCommitID(commit) else { return nil }
+        let log = await runner.run(args: ["log", "--no-color", "--no-show-signature", "-n", "1", "--format=%s", commit, "--"], timeout: 15)
+        return log.succeeded && !log.truncated && log.stdout.utf8.last == UInt8(ascii: "\n") ? String(log.stdout.dropLast()) : nil
     }
 
     /// Runs Git without the options it does not know: hosts can have an older Git. It rejects an
@@ -103,60 +188,105 @@ public struct RepoService: Sendable {
         return await run(args, newer: newer, timeout: timeout)
     }
 
-    private enum Configuration { case values([String: [String]]), failure(CommandResult) }
+    private enum Configuration { case values(Settings), failure(CommandResult) }
 
     /// Reads all settings whose lowercase name matches `pattern`; `names` are the possible starts of a name.
-    private func configuration(_ pattern: String, names: [String]) async -> Configuration {
-        let result = await runner.run(args: ["config", "-z", "--get-regexp", pattern], timeout: 15)
+    /// Write `[.]` for a dot: no quoting of a backslash works in every login shell (see `SSHGitRunner.quote`).
+    private func configuration(_ pattern: String, names: [String], of gitDirectory: [String] = []) async -> Configuration {
+        let result = await runner.run(args: gitDirectory + ["config", "-z", "--get-regexp", pattern], timeout: 15)
         // Git exits with 1 when nothing matches. Anything else, such as an unreachable host, ends here.
         guard result.succeeded || (result.exitCode == 1 && !result.timedOut) else { return .failure(result) }
         if result.truncated { return .failure(refusal("The Git configuration is too long to check. Nothing was pulled or pushed.")) }
-        var values: [String: [String]] = [:]
+        var values = Settings()
         for entry in result.stdout.split(separator: "\0") {
             let parts = entry.split(separator: "\n", maxSplits: 1, omittingEmptySubsequences: false)
             let name = String(parts[0])
             // Text that a shell start file on an SSH host prints would hide the first setting.
             // Compared as bytes: a branch name that starts with a combining mark merges with the dot before it.
-            guard names.contains(where: { name.utf8.starts(with: $0.utf8) }) else {
+            guard names.contains(where: { name.begins(with: $0) }) else {
                 return .failure(refusal("The Git configuration could not be read reliably. If this repository is on another computer, a shell start file there may print text. Nothing was pulled or pushed."))
             }
-            values[name, default: []].append(parts.count > 1 ? String(parts[1]) : "true")
+            values.add(parts.count > 1 ? String(parts[1]) : "true", to: name)
         }
         return .values(values)
     }
 
-    /// The part of a fetch refspec that names what is written here, if anything is.
-    private static func destination(ofFetch refspec: String) -> String? {
-        guard !refspec.hasPrefix("^"), let colon = refspec.lastIndex(of: ":") else { return nil }
-        let name = String(refspec[refspec.index(after: colon)...])
-        if name.isEmpty || name.hasPrefix("refs/") { return name.isEmpty ? nil : name }
-        return ["heads/", "tags/", "remotes/"].contains { name.hasPrefix($0) } ? "refs/" + name : "refs/heads/" + name
-    }
-
     /// A forced refspec that writes local branches replaces them on every fetch, with their unpushed commits.
-    private static func forcedFetchProblem(_ refspecs: [String]) -> String? {
+    private static func forcedFetchProblem(_ refspecs: [Refspec]) -> String? {
         let branches = "refs/heads/"
         guard let refspec = refspecs.first(where: { refspec in
-            guard refspec.hasPrefix("+"), let name = destination(ofFetch: refspec) else { return false }
-            guard let star = name.firstIndex(of: "*") else { return name.hasPrefix(branches) }
-            let start = String(name[..<star])
-            return start.hasPrefix(branches) || branches.hasPrefix(start)
+            guard refspec.isForced, let name = refspec.written else { return false }
+            let start = name.utf8.prefix { $0 != UInt8(ascii: "*") }
+            return start.starts(with: branches.utf8) || (start.count < name.utf8.count && branches.utf8.starts(with: start))
         }) else { return nil }
-        return "Git is set up to overwrite local branches when it fetches (\(refspec)), which can discard commits that were never pushed. Nothing was fetched, pulled or pushed. Change the fetch setting of that remote, or fetch in Terminal."
+        return "Git is set up to overwrite local branches when it fetches (\(refspec.text)), which can discard commits that were never pushed. Nothing was fetched, pulled or pushed. Change the fetch setting of that remote, or fetch in Terminal."
+    }
+
+    /// For a remote without an address in the settings, Git may read an old file in .git/remotes or .git/branches.
+    /// The settings do not show how that file writes local branches. Git gives the name back if there is no file.
+    private func oldRemoteProblem(_ remote: String, in settings: Settings) async -> CommandResult? {
+        guard settings["remote.\(remote).url"] == nil, !["", ".", ".."].contains(remote), !remote.utf8.contains(UInt8(ascii: "/")) else { return nil }
+        let address = await runner.run(args: ["ls-remote", "--get-url", "--", remote], timeout: 15)
+        guard address.succeeded else { return address }
+        guard !address.stdout.isEmpty, !same(address.stdout, remote + "\n") else { return nil }
+        return refusal("The remote \(remote) is described in an old file in .git/remotes or .git/branches, which Git Manager cannot check. Nothing was fetched, pulled or pushed. Run git remote rename \(remote) \(remote) in Terminal to move it to the settings, then refresh.")
     }
 
     public func fetch() async -> CommandResult {
-        let values: [String: [String]]
-        switch await configuration(#"^remote\..*\.fetch$"#, names: ["remote."]) {
+        // Names that are not UTF-8 stop a longer pattern in some character sets.
+        let sections = ["remote", "branch", "fetch"], pattern = "^(remote|branch|fetch)"
+        var settings: Settings
+        switch await configuration(pattern, names: sections, of: ["--git-dir=.git"]) {
         case .failure(let result): return result
-        case .values(let read): values = read
+        case .values(let read): settings = read
         }
-        let refspecs = values.values.flatMap { $0 }
+        func remotesWithoutAddress() -> Set<[UInt8]> {
+            let names = ["origin"] + settings.all("branch", "remote").compactMap(\.values.last) + settings.all("remote", "fetch").map(\.name)
+            return Set(names.filter { settings["remote.\($0).url"] == nil }.map { Array($0.utf8) })
+        }
+        if remotesWithoutAddress().contains(Array("origin".utf8)) {
+            // It is also missing when this folder has no repository of its own: then Git reads no settings at all here.
+            let own = await runner.run(args: ["--git-dir=.git", "rev-parse", "--git-dir"], timeout: 15)
+            if !own.succeeded {
+                guard own.exitCode == 128, !own.timedOut else { return own }
+                switch await outerRepository() {
+                case .damaged: return refusal(Self.damagedMessage + " Nothing was fetched.")
+                case .failure(let result): return result
+                case .subfolder:
+                    switch await configuration(pattern, names: sections) {
+                    case .failure(let result): return result
+                    case .values(let read): settings = read
+                    }
+                }
+            }
+        }
+        for remote in remotesWithoutAddress() {
+            if let problem = await oldRemoteProblem(String(decoding: remote, as: UTF8.self), in: settings) { return problem }
+        }
+        let refspecs = settings.all("remote", "fetch").flatMap(\.values).map(Refspec.init)
         if let problem = Self.forcedFetchProblem(refspecs) { return refusal(problem) }
         // Prune only remote-tracking branches. A refspec that writes to local branches or
         // tags, or fetch.pruneTags, would make --prune delete ones that were never pushed.
-        let onlyTracking = refspecs.allSatisfy { Self.destination(ofFetch: $0)?.hasPrefix("refs/remotes/") ?? $0.hasPrefix("^") }
-        return await runFetch([onlyTracking && !refspecs.isEmpty ? "--prune" : "--no-prune"], timeout: Self.fetchTimeout)
+        guard !refspecs.isEmpty, refspecs.allSatisfy({ $0.isNegative || $0.writesTrackingBranches }) else {
+            let result = await runFetch(["--no-prune"], timeout: Self.fetchTimeout)
+            return result.succeeded ? await pruneTrackingBranches(settings) ?? result : result
+        }
+        // Where the user switched pruning off, Git's own rules decide, separately for each remote.
+        let keepsBranches = settings.isOff("fetch.prune") || settings.all("remote", "prune").contains { $0.values.last.map(Settings.isOff) ?? false }
+        return await runFetch(keepsBranches ? [] : ["--prune"], timeout: Self.fetchTimeout)
+    }
+
+    /// Forgets branches deleted on the server when another refspec forbids --prune in the fetch itself, so that the
+    /// branch checked out here does not look up to date for ever. Needs a second connection.
+    private func pruneTrackingBranches(_ settings: Settings) async -> CommandResult? {
+        let head = await runner.run(args: ["symbolic-ref", "--quiet", "HEAD"], timeout: 15)
+        let branch = head.stdout.trimmingCharacters(in: .newlines).removing(prefix: "refs/heads/")
+        let remote = settings["branch.\(branch).remote"]?.last ?? "origin"
+        let refspecs = (settings["remote.\(remote).fetch"] ?? []).map(Refspec.init).filter { $0.isNegative || $0.writesTrackingBranches }
+        guard refspecs.contains(where: \.writesTrackingBranches),
+              !settings.isOff(settings["remote.\(remote).prune"] == nil ? "fetch.prune" : "remote.\(remote).prune") else { return nil }
+        // An empty --refmap and named refspecs: nothing else is written or pruned.
+        return await runFetch(["--prune", "--no-tags", "--refmap="], from: ["--", remote] + refspecs.map(\.text), timeout: Self.fetchTimeout)
     }
 
     /// What Sync fetches, and where it pushes. All names are exact, so nothing depends on
@@ -168,6 +298,12 @@ public struct RepoService: Sendable {
         let push: Push
         /// Git checks or pushes something by the name of the branch: a pre-push hook in the settings, or submodules.
         var pushesByName = false
+        /// A push would only send the branch back to where it was just fetched from.
+        var pushesOnlyToUpstream = false
+        /// `git pull` would also check out the new commits of submodules.
+        var updatesSubmodules = false
+        /// `Lib` and `lib` are the same file on the repository's disk.
+        var ignoresCase = false
     }
     private enum RoutePlan { case route(SyncRoute), refuse(String) }
 
@@ -187,10 +323,11 @@ public struct RepoService: Sendable {
     /// overwrite local commits, make a merge, or change anything else on the server; and, for a new
     /// branch, settings that say it does not belong on origin under its own name.
     private func route(for branch: String, publishing: Bool = false) async -> RoutePlan {
-        let values: [String: [String]]
+        let values: Settings
+        // "hook" without the dot: the match would fail at a hook name that starts with a byte that is not UTF-8.
         switch await configuration(
-            #"^(hook\.|(push\.(default|recursesubmodules)|submodule\.recurse|pull\.twohead|remote\.pushdefault|remote\..*\.(push|pushurl|mirror|fetch)|branch\..*\.(remote|pushremote|merge|mergeoptions))$)"#,
-            names: ["push.", "submodule.recurse", "hook.", "pull.twohead", "remote.", "branch."]) {
+            "^(hook|(core[.]ignorecase|push[.](default|recursesubmodules|followtags)|submodule[.]recurse|pull[.]twohead|remote[.]pushdefault|remote[.].*[.](push|pushurl|url|mirror|fetch)|url[.].*[.]pushinsteadof|branch[.].*[.](remote|pushremote|merge|mergeoptions))$)",
+            names: ["core.ignorecase", "push.", "submodule.recurse", "hook", "pull.twohead", "remote.", "url.", "branch."]) {
         case .failure(let result): return .refuse(result.failureMessage)
         case .values(let read): values = read
         }
@@ -198,31 +335,33 @@ public struct RepoService: Sendable {
         let source = values["branch.\(branch).remote"]?.last ?? "origin"
         let remote = values["branch.\(branch).pushremote"]?.last ?? values["remote.pushdefault"]?.last ?? source
         let advice = "Nothing was pulled or pushed. Push in Terminal, or change that setting."
-        let off = ["false", "no", "off", "0", ""]
-        if let mirror = values["remote.\(remote).mirror"]?.last, !off.contains(mirror.lowercased()) {
+        if let mirror = values["remote.\(remote).mirror"]?.last, !Settings.isOff(mirror) {
             return .refuse("\(remote) is set up as a mirror, so a push would change every branch there. \(advice)")
         }
-        let refspecs = values["remote.\(remote).push"] ?? []
+        let refspecs = (values["remote.\(remote).push"] ?? []).map(Refspec.init)
         // Review servers take HEAD:refs/for/main; any other branch would be changed by mistake.
         let branches = ["", branch, own, "refs/heads/*"] + (publishing ? [] : values["branch.\(branch).merge"] ?? [])
         if let other = refspecs.first(where: { refspec in
-            guard let colon = refspec.firstIndex(of: ":") else { return false }
-            let destination = String(refspec[refspec.index(after: colon)...])
-            return !branches.contains(destination) && (publishing || !destination.hasPrefix("refs/for/"))
+            guard let destination = refspec.destination else { return false }
+            return !branches.contains { same($0, destination) } && (publishing || !destination.begins(with: "refs/for/"))
         }) {
-            return .refuse("Git is set up to push \(other) to \(remote), not to a branch named \(branch). \(advice)")
+            return .refuse("Git is set up to push \(other.text) to \(remote), not to a branch named \(branch). \(advice)")
         }
         if publishing { return .route(SyncRoute(remote: source, merge: own, push: .to(remote: remote, refs: [own]))) }
-        // A leading + forces the push; any source but this branch pushes something else.
+        // Any source but this branch pushes something else.
         let sources = ["HEAD", "@", branch, "heads/\(branch)", own]
-        if let other = refspecs.first(where: { !sources.contains(String($0.split(separator: ":", omittingEmptySubsequences: false).first ?? "")) }) {
-            return .refuse("Git is set up to push \(other) to \(remote), which can change more than this branch. \(advice)")
+        if let other = refspecs.first(where: { refspec in refspec.isNegative || !sources.contains { same($0, refspec.source) } }) {
+            return .refuse("Git is set up to push \(other.text) to \(remote), which can change more than this branch. \(advice)")
+        }
+        if let forced = refspecs.first(where: \.isForced) {
+            return .refuse("Git is set up to force the push (\(forced.text)) to \(remote), which can overwrite newer commits there. \(advice)")
         }
         let mode = values["push.default"]?.last ?? "simple"
         if refspecs.isEmpty, mode == "matching" {
             return .refuse("Git is set up to push every branch with a matching name (push.default). \(advice)")
         }
-        if let problem = Self.forcedFetchProblem(values["remote.\(source).fetch"] ?? []) { return .refuse(problem) }
+        if let problem = Self.forcedFetchProblem((values["remote.\(source).fetch"] ?? []).map(Refspec.init)) { return .refuse(problem) }
+        if let problem = await oldRemoteProblem(source, in: values) { return .refuse(problem.failureMessage) }
         let strategies = (values["pull.twohead"] ?? []).flatMap { $0.split(separator: " ").map(String.init) }
         if strategies.contains(where: { !["ort", "recursive"].contains($0) })
             || (values["branch.\(branch).mergeoptions"] ?? []).contains(where: Self.changesTheMerge) {
@@ -232,20 +371,20 @@ public struct RepoService: Sendable {
             return .refuse("This branch does not follow exactly one branch. Nothing was pulled or pushed. Pull in Terminal.")
         }
 
-        let push: SyncRoute.Push
+        var push: SyncRoute.Push
         if !refspecs.isEmpty {
             let refs = refspecs.map { refspec -> String in
-                let destination = refspec.firstIndex(of: ":").map { String(refspec[refspec.index(after: $0)...]) } ?? ""
-                return ["", branch, "refs/heads/*"].contains(destination) ? own : destination
+                let destination = refspec.destination ?? ""
+                return ["", branch, "refs/heads/*"].contains { same($0, destination) } ? own : destination
             }
             push = .to(remote: remote, refs: refs)
         } else {
             switch mode {
-            case "simple" where remote == source && merge != own:
+            case "simple" where same(remote, source) && !same(merge, own):
                 push = .refuse("This branch follows \(merge), which has another name, so Git does not push it. Nothing was pushed. Push it once in Terminal.")
             case "simple", "current":
                 push = .to(remote: remote, refs: [own])
-            case "upstream" where remote == source, "tracking" where remote == source:
+            case "upstream" where same(remote, source), "tracking" where same(remote, source):
                 push = .to(remote: remote, refs: [merge])
             default:
                 push = .refuse("Git is set up not to push this branch without a destination (push.default is \(mode)). Nothing was pushed. Push in Terminal, or change that setting.")
@@ -253,24 +392,59 @@ public struct RepoService: Sendable {
         }
         // The button says Sync, so it must not create a branch on a server. Only the server knows: a tracking
         // branch can be missing (a remote given as a URL) or left over from a branch that was deleted there.
+        var pushesOnlyToUpstream = false
         if case .to(_, let refs) = push {
             // ls-remote with a name asks the address for fetching, which can be another repository.
-            let addresses = values["remote.\(remote).pushurl"] ?? [remote]
-            for ref in refs where ref.hasPrefix("refs/heads/") && (remote != source || ref != merge) {
+            var addresses = [remote]
+            let urls = values["remote.\(remote).url"] ?? [], pushURLs = values["remote.\(remote).pushurl"]
+            let isRewritten = !values.all("url", "pushinsteadof").isEmpty
+            var pushesElsewhere = isRewritten || urls.count > 1 || pushURLs != nil
+            if pushesElsewhere, !urls.isEmpty || pushURLs != nil {
+                let listed = await runner.run(args: ["remote", "get-url", "--push", "--all", "--", remote], timeout: 15)
+                guard listed.succeeded, !listed.truncated else { return .refuse(listed.failureMessage + "\nNothing was pulled or pushed.") }
+                addresses = listed.stdout.split(separator: "\n").map(String.init)
+                pushesElsewhere = addresses.count != 1 || !same(addresses.first, urls.first)
+                if !pushesElsewhere { addresses = [remote] }
+            }
+            check: for ref in refs where ref.begins(with: "refs/heads/") {
+                // Many block pushes with an address that does not exist. Such a branch is still pulled.
+                let isOwnUpstream = same(remote, source) && same(ref, merge)
                 for address in addresses {
-                    let listed = await runner.run(args: ["ls-remote", address, ref], timeout: 60)
-                    guard listed.succeeded else { return .refuse(listed.failureMessage + "\nNothing was pulled or pushed.") }
-                    guard !listed.truncated, listed.stdout.split(separator: "\n").contains(where: { $0.hasSuffix("\t" + ref) }) else {
-                        return .refuse("Sync would create the branch \(ref.dropFirst("refs/heads/".count)) on \(remote). Nothing was pulled or pushed. Push it once in Terminal, then sync.")
+                    // The fetch of this Sync fails if the branch is missing where it comes from.
+                    if isOwnUpstream, !pushesElsewhere || same(address, urls.first) { continue }
+                    let listed = await runner.run(args: ["ls-remote", "--", address, ref], timeout: 60)
+                    guard listed.succeeded else {
+                        if isOwnUpstream { push = .refuse(listed.failureMessage + "\nNothing was pushed."); break check }
+                        return .refuse(listed.failureMessage + "\nNothing was pulled or pushed.")
+                    }
+                    guard !listed.truncated, Self.commit(of: ref, in: listed) != nil else {
+                        let problem = "Sync would create the branch \(ref.removing(prefix: "refs/heads/")) on \(remote)."
+                        if isOwnUpstream { push = .refuse("\(problem) Nothing was pushed. Push it once in Terminal, then sync."); break check }
+                        return .refuse("\(problem) Nothing was pulled or pushed. Push it once in Terminal, then sync.")
                     }
                 }
             }
+            // A push also sends tags when the user set push.followTags.
+            pushesOnlyToUpstream = !pushesElsewhere && same(remote, source) && refs.allSatisfy { same($0, merge) }
+                && (values["push.followtags"] == nil || values.isOff("push.followtags"))
         }
         // Any such value counts, even if a later one overrides it: pushing by name is right without them too.
-        let pushesByName = values.contains { name, set in name.utf8.starts(with: "hook.".utf8) && set.contains("pre-push") }
-            || (values["push.recursesubmodules"] ?? []).contains { ["on-demand", "only"].contains($0) }
-            || (values["submodule.recurse"] ?? []).contains { !off.contains($0.lowercased()) }
-        return .route(SyncRoute(remote: source, merge: merge, push: push, pushesByName: pushesByName))
+        let recurses = (values["submodule.recurse"] ?? []).contains { !Settings.isOff($0) }
+        let hooks = values.all("hook", "event").flatMap(\.values) + (values["hook.event"] ?? [])
+        let sendsSubmodules = (values["push.recursesubmodules"] ?? []).contains { ["on-demand", "only"].contains($0) }
+        let pushesByName = recurses || sendsSubmodules || hooks.contains("pre-push")
+        return .route(SyncRoute(remote: source, merge: merge, push: push, pushesByName: pushesByName,
+                                pushesOnlyToUpstream: pushesOnlyToUpstream, updatesSubmodules: recurses,
+                                ignoresCase: values["core.ignorecase"] != nil && !values.isOff("core.ignorecase")))
+    }
+
+    /// The commit that `ls-remote` lists for exactly this name.
+    private static func commit(of ref: String, in listed: CommandResult) -> String? {
+        for line in listed.stdout.split(separator: "\n") {
+            let words = line.split(separator: "\t", maxSplits: 1)
+            if words.count == 2, same(String(words[1]), ref) { return String(words[0]) }
+        }
+        return nil
     }
 
     private enum PublishPlan { case publish, pull, refuse(String) }
@@ -295,7 +469,10 @@ public struct RepoService: Sendable {
             return .refuse("This branch is set up for \(other), not origin. Nothing was pushed. Push it once in Terminal.")
         }
         guard let merge else { return .publish }
-        guard merge == "refs/heads/\(branch)" else {
+        guard same(merge, "refs/heads/\(branch)") else {
+            if remote == nil {
+                return .refuse("This branch is set up to follow \(merge), but the setting that names its remote is missing (branch.\(branch).remote). Nothing was pulled or pushed. Choose the branch to follow with git branch -u in Terminal, then sync.")
+            }
             return .refuse("This branch follows \(merge) on origin, but this repository is not set up to fetch that branch. Nothing was pulled or pushed. Pull and push in Terminal.")
         }
         return .pull
@@ -307,16 +484,48 @@ public struct RepoService: Sendable {
         return heads.succeeded && !heads.truncated && heads.stdout.isEmpty
     }
 
+    private static let damagedMessage = "This folder is inside another Git repository, and Git uses that one instead, because the .git folder here is empty or damaged. Look at it in Terminal before you change anything."
+    private enum OuterRepository { case damaged, subfolder, failure(CommandResult) }
+
+    /// Why Git finds no repository in this folder: its .git is damaged, or it has none and is part of a repository.
+    private func outerRepository() async -> OuterRepository {
+        let git = await open(".git")
+        if Self.isMissing(git) { return .subfolder }
+        return git.succeeded || (git.exitCode == 128 && !git.timedOut) ? .damaged : .failure(git)
+    }
+
+    /// Only Git runs on a host, so Git opens the file.
+    private func open(_ path: String) async -> CommandResult {
+        await runner.run(args: ["hash-object", "--no-filters", "--", path], timeout: 15)
+    }
+    private static func isMissing(_ opened: CommandResult) -> Bool {
+        opened.exitCode == 128 && !opened.timedOut && ["No such file or directory", "Not a directory"].contains { opened.stderr.contains($0) }
+    }
+
+    /// Reasons not to sync that the status does not show.
+    ///
     /// Git ignores an empty or damaged .git folder and answers for the repository around it, which Sync would
     /// then pull and push. Named with --git-dir, the .git in this folder is the only one Git tries: a folder, a
     /// link, or the file of a worktree or submodule. The exit code alone decides, so a login script's text and
     /// core.worktree, here or in the repository around it, cannot change the answer.
-    private func outerRepositoryProblem() async -> String? {
-        let own = await runner.run(args: ["--git-dir=.git", "rev-parse", "--git-dir"], timeout: 15)
-        guard !own.succeeded else { return nil }
-        // Git exits with 128 when .git is missing or no repository; anything else is another failure.
-        guard own.exitCode == 128, !own.timedOut else { return own.failureMessage }
-        return "This folder is inside another Git repository, and Git uses that one instead. Nothing was pulled or pushed. If this folder should be a repository, its .git folder is empty or damaged. To sync the outer repository, add its top folder."
+    ///
+    /// Between two steps of a series of patches, reverts or cherry-picks the branch looks finished, but holds a part.
+    private func hiddenProblem() async -> String? {
+        let series = ["rebase-apply/applying", "sequencer/todo"]
+        let own = await runner.run(args: ["--git-dir=.git", "rev-parse", "--git-dir"] + series.flatMap { ["--git-path", $0] }, timeout: 15)
+        guard own.succeeded else {
+            // Git exits with 128 when .git is missing or no repository; anything else is another failure.
+            guard own.exitCode == 128, !own.timedOut else { return own.failureMessage }
+            return "This folder is inside another Git repository, and Git uses that one instead. Nothing was pulled or pushed. If this folder should be a repository, its .git folder is empty or damaged. To sync the outer repository, add its top folder."
+        }
+        for path in own.stdout.split(separator: "\n").map(String.init) where series.contains(where: { path.hasSuffix($0) }) {
+            let opened = await open(path)
+            if opened.succeeded {
+                return "A series of patches, reverts or cherry-picks (git am, git revert or git cherry-pick) is not finished. Nothing was pulled or pushed. Finish it in Terminal with --continue, or end it with --quit, which keeps the commits made so far, then sync."
+            }
+            guard Self.isMissing(opened) else { return opened.failureMessage + "\nNothing was pulled or pushed." }
+        }
+        return nil
     }
 
     private func refusal(_ message: String) -> CommandResult {
@@ -329,7 +538,7 @@ public struct RepoService: Sendable {
         if before.connectionFailure != nil { // Asking the same host again could only fail once more.
             return SyncOutcome(result: refusal(before.status.error ?? "The host could not be reached."), snapshot: before)
         }
-        var updatedFetch = lastFetch
+        var updatedFetch = lastFetch, updatesSubmodules = false
         let result: CommandResult
         if before.status.dirtyCountIsLowerBound {
             result = CommandResult(stdout: "", stderr: Self.incompleteStatusMessage + " Nothing was pulled or pushed.", exitCode: -1)
@@ -340,16 +549,16 @@ public struct RepoService: Sendable {
                 : before.status.isUnborn ? "Create a commit before syncing this branch."
                 : "This repository has no remote named origin, so there is nowhere to sync to. Add one in Terminal."
             result = refusal(before.status.error ?? reason)
-        } else if let displayed, displayed.branch != before.status.branch || displayed.upstream != before.status.upstream {
+        } else if let displayed, !same(displayed.branch, before.status.branch) || !same(displayed.upstream, before.status.upstream) {
             result = refusal("The checked out branch, or the remote branch it follows, has changed since the last refresh. Nothing was pulled or pushed. Check the branch, then sync again.")
         } else {
             let branch = before.status.branch
             var plan = PublishPlan.pull
-            if let problem = await outerRepositoryProblem() {
+            if let problem = await hiddenProblem() {
                 plan = .refuse(problem)
             } else if before.status.upstream == nil {
                 plan = await publishPlan(for: branch)
-            } else if before.status.upstreamGone, before.status.upstream == "origin/" + branch {
+            } else if before.status.upstreamGone, same(before.status.upstream, "origin/" + branch) {
                 let configured = await publishPlan(for: branch)
                 if case .refuse = configured { plan = configured }
                 else if await originIsEmpty() { plan = .publish }
@@ -363,28 +572,33 @@ public struct RepoService: Sendable {
                     // Full names: a branch may share its name with a tag or start with a refspec character such as +.
                     // The empty lease lets the push create the branch, but never change one that is already there.
                     result = await runner.run(
-                        args: ["push", "--force-with-lease=refs/heads/\(branch):", "--set-upstream", "origin",
+                        args: ["push", "--force-with-lease=refs/heads/\(branch):", "--set-upstream", "--", "origin",
                                "refs/heads/\(branch):refs/heads/\(branch)"], timeout: Self.syncTimeout)
                 }
             case .pull:
                 switch await route(for: branch) {
                 case .refuse(let reason): result = refusal(reason)
-                case .route(let route): (result, updatedFetch) = await pullThenPush(before, route)
+                case .route(let route):
+                    updatesSubmodules = route.updatesSubmodules
+                    (result, updatedFetch) = await pullThenPush(before, route)
                 }
             }
         }
-        let after = await snapshot(lastFetch: updatedFetch, operationError: result.succeeded ? nil : result.failureMessage)
+        var after = await snapshot(lastFetch: updatedFetch, operationError: result.succeeded ? nil : result.failureMessage)
+        // Never done here: it would move what is checked out in the submodule and overwrite ignored files there.
+        if updatesSubmodules, after.head != before.head, !after.movedSubmodules.isSubset(of: before.movedSubmodules) {
+            after.status.error = [after.status.error, "The incoming commits moved a submodule, and Sync does not update submodules. Run git submodule update in Terminal."]
+                .compactMap { $0 }.joined(separator: "\n")
+        }
         return SyncOutcome(result: result, snapshot: after)
     }
 
     /// Whether Git may run a pre-push hook file, also in the folder that core.hooksPath names. Only Git runs on a
-    /// host, so Git reads the file. Any answer but a missing file counts as a hook.
+    /// host. Any answer but a missing file counts as a hook.
     private func mayHavePrePushHook() async -> Bool {
         let path = await runner.run(args: ["rev-parse", "--git-path", "hooks/pre-push"], timeout: 15)
         guard path.succeeded, path.stdout.hasSuffix("\n"), !path.stdout.unicodeScalars.contains("\u{FFFD}") else { return true }
-        let hook = await runner.run(args: ["hash-object", "--no-filters", "--", String(path.stdout.dropLast())], timeout: 15)
-        return hook.succeeded || hook.timedOut || hook.exitCode != 128
-            || !["No such file or directory", "Not a directory"].contains { hook.stderr.contains($0) }
+        return !Self.isMissing(await open(String(path.stdout.dropLast())))
     }
 
     private static func isCommitID(_ text: String) -> Bool {
@@ -397,19 +611,36 @@ public struct RepoService: Sendable {
         return head.flatMap { isCommitID($0) ? $0 : nil }
     }
 
+    /// `1 .M SC..` and the path after five more words: another commit is checked out than the one recorded.
+    private static func movedSubmodules(inStatus output: String) -> Set<String> {
+        Set(output.split(separator: "\0").compactMap { record in
+            let words = record.split(separator: " ", maxSplits: 8)
+            return words.count == 9 && words[0] == "1" && words[2].hasPrefix("SC") ? String(words[8]) : nil
+        })
+    }
+
+    /// `1 A. S... 000000 160000` and the path after four more words. A moved one starts with 2 and has one word more.
+    private static func stagedSubmodules(inStatus output: String) -> [String] {
+        output.split(separator: "\0").compactMap { record in
+            let before = record.hasPrefix("1 ") ? 8 : record.hasPrefix("2 ") ? 9 : 0
+            let words = record.split(separator: " ", maxSplits: before)
+            return before > 0 && words.count == before + 1 && !words[1].hasPrefix(".") && words[4] == submoduleMode ? String(words[before]) : nil
+        }
+    }
+
     private enum StatusCheck { case passed(head: String), failed(CommandResult) }
 
     /// Reads the status between two steps of a Sync. The user may have switched branches in Terminal meanwhile.
     private func check(_ before: RepoStatus, after step: String, consequence: String) async -> StatusCheck {
-        let result = await runner.run(args: Self.statusArguments, timeout: 15)
+        let result = await runStatus()
         guard result.succeeded else { return .failed(result) }
         if result.truncated {
             return .failed(refusal("There are too many changed files to check for conflicts after the \(step). \(consequence)"))
         }
         let status = GitParser.status(result.stdout)
-        guard status.branch == before.branch, status.isDetached == before.isDetached, status.upstream == before.upstream else {
+        guard same(status.branch, before.branch), status.isDetached == before.isDetached, same(status.upstream, before.upstream) else {
             // Git cannot merge only if a branch is still checked out, so a switch in the last moment can move the new one.
-            let moved = step == "pull" && status.branch != before.branch && !status.isDetached
+            let moved = step == "pull" && !same(status.branch, before.branch) && !status.isDetached
                 ? " \(status.branch) may have been moved forward to \(before.upstream ?? before.branch)." : ""
             return .failed(refusal("The branch changed during the \(step): the checked out branch, or the remote branch it follows, is not the same any more. \(consequence)\(moved) Check the branch, then sync again."))
         }
@@ -422,6 +653,66 @@ public struct RepoService: Sendable {
         return .passed(head: head)
     }
 
+    private static let submoduleMode = "160000"
+
+    /// Modes and paths of the raw output of `diff-tree -z`: `:old new commit commit A`, then the path.
+    private static func changes(in output: String) -> [(old: Substring, new: Substring, path: String)] {
+        let parts = output.split(separator: "\0")
+        return stride(from: 0, to: parts.count - 1, by: 2).compactMap { index in
+            let words = parts[index].dropFirst().split(separator: " ")
+            return words.count < 2 ? nil : (words[0], words[1], String(parts[index + 1]))
+        }
+    }
+
+    /// Git deletes the whole folder of a submodule, with everything in it that was never committed or pushed, when a
+    /// file or link takes the place of the submodule or of a folder above it. No option of `git merge` prevents that.
+    /// On a disk that ignores case, a new file `lib` also does this to a submodule `Lib` that stays.
+    private func submoduleProblem(_ snapshot: RepoSnapshot, from head: String, to target: String, ignoresCase: Bool) async -> CommandResult? {
+        func changes(_ kinds: String) async -> CommandResult {
+            // The user's settings could leave submodules out.
+            await runner.run(args: ["diff-tree", "-r", "-z", "--raw", "--abbrev=4", "--no-renames", "--ignore-submodules=none",
+                                    "--diff-filter=" + kinds, head, target], timeout: 60)
+        }
+        // Names that differ only in case or encoding can be the same file.
+        func folded(_ path: String) -> [UInt8] { Array(path.decomposedStringWithCanonicalMapping.lowercased().utf8) }
+        func files(_ changes: [(old: Substring, new: Substring, path: String)]) -> Set<[UInt8]> {
+            Set(changes.filter { $0.old == "000000" && $0.new != Self.submoduleMode }.map { folded($0.path) })
+        }
+        func isReplaced(_ submodule: String, by files: Set<[UInt8]>) -> Bool {
+            let path = folded(submodule)
+            return files.contains(path) || path.indices.contains { path[$0] == UInt8(ascii: "/") && files.contains(Array(path[..<$0])) }
+        }
+        let tooMany = "There are too many incoming changes to check whether they replace a submodule. Nothing was pulled or pushed. Pull in Terminal."
+        let first = await changes(ignoresCase ? "ADT" : "DT")
+        guard first.succeeded else { return first }
+        guard !first.truncated else { return refusal(tooMany) }
+        let changed = Self.changes(in: first.stdout)
+        let lost = changed.filter { $0.old == Self.submoduleMode }
+        var added = files(changed), replaced = lost.first { $0.new != "000000" }?.path
+        if replaced == nil, !(lost.isEmpty && snapshot.stagedSubmodules.isEmpty), !ignoresCase {
+            let result = await changes("A")
+            guard result.succeeded else { return result }
+            guard !result.truncated else { return refusal(tooMany) }
+            added = files(Self.changes(in: result.stdout))
+        }
+        if replaced == nil { replaced = (lost.map(\.path) + snapshot.stagedSubmodules).first { isReplaced($0, by: added) } }
+        if replaced == nil, ignoresCase, !added.isEmpty {
+            // Lists only folders and submodules, also those that .gitmodules does not name.
+            let tree = await runner.run(args: ["ls-tree", "-r", "-d", "-z", "--abbrev=4", head], timeout: 60)
+            guard tree.succeeded else { return tree }
+            guard !tree.truncated else { return refusal(tooMany) }
+            // `160000 commit abcd`, a tab and the path. A renamed submodule is no file and is not in `added`.
+            replaced = tree.stdout.split(separator: "\0").lazy.filter { $0.hasPrefix(Self.submoduleMode + " ") }
+                .compactMap { $0.split(separator: "\t", maxSplits: 1).last.map(String.init) }.first { isReplaced($0, by: added) }
+        }
+        guard let replaced else { return nil }
+        // With own commits, the difference also shows these backwards, and the merge changes no files.
+        let isBehind = await runner.run(args: ["merge-base", "--is-ancestor", head, target], timeout: 60)
+        if isBehind.exitCode == 1, !isBehind.timedOut { return nil }
+        guard isBehind.succeeded else { return isBehind }
+        return refusal("The incoming commits replace the submodule \(replaced) with a file, which would delete its folder. Nothing was pulled or pushed. Save what you need from it, then pull in Terminal.")
+    }
+
     /// Fetch, check, merge the exact commit, check, push the exact commit. Not `git pull`: it merges into
     /// whatever branch is checked out when its download ends, and overwrites ignored files without asking.
     private func pullThenPush(_ snapshot: RepoSnapshot, _ route: SyncRoute) async -> (CommandResult, Date?) {
@@ -429,22 +720,25 @@ public struct RepoService: Sendable {
         var target = ""
         if before.upstream == nil {
             // A single-branch clone has no tracking branch for this one, so ask the server for the commit.
-            let listed = await runner.run(args: ["ls-remote", route.remote, route.merge], timeout: 60)
+            let listed = await runner.run(args: ["ls-remote", "--", route.remote, route.merge], timeout: 60)
             guard listed.succeeded else { return (listed, before.lastFetch) }
-            for line in listed.stdout.split(separator: "\n") where !listed.truncated && line.hasSuffix("\t" + route.merge) {
-                target = String(line.prefix { $0 != "\t" })
-            }
+            if !listed.truncated { target = Self.commit(of: route.merge, in: listed) ?? "" }
             guard Self.isCommitID(target) else {
                 return (refusal("couldn't find remote ref \(route.merge). Nothing was pulled or pushed."), before.lastFetch)
             }
         }
         // Naming the branch makes this fail when it was deleted on the server; a push would create it again.
-        let fetch = await runFetch(["--no-prune"], from: [route.remote, route.merge], timeout: Self.syncTimeout)
+        let fetch = await runFetch(["--no-prune"], from: ["--", route.remote, route.merge], timeout: Self.syncTimeout)
         guard fetch.succeeded else { return (fetch, before.lastFetch) }
         let fetched = Date()
-        // Read before the check, so that nothing but the start of the merge lies between the two.
+        // All this is read before the check, so that nothing but the start of the merge lies between the two.
         let upstream = before.upstream == nil ? nil
             : await runner.run(args: ["rev-parse", "--verify", "--quiet", "\(before.branch)@{upstream}^{commit}"], timeout: 15)
+        if let upstream { target = upstream.succeeded ? upstream.stdout.trimmingCharacters(in: .whitespacesAndNewlines) : "" }
+        var problem: CommandResult?
+        if let head = snapshot.head, head != target, Self.isCommitID(target) {
+            problem = await submoduleProblem(snapshot, from: head, to: target, ignoresCase: route.ignoresCase)
+        }
         switch await check(before, after: "fetch", consequence: "Nothing was pulled or pushed.") {
         case .failed(let result): return (result, fetched)
         case .passed(let head):
@@ -452,12 +746,10 @@ public struct RepoService: Sendable {
                 return (refusal("The branch changed during the fetch. Nothing was pulled or pushed. Check the branch, then sync again."), fetched)
             }
         }
-        if let upstream {
-            target = upstream.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard upstream.succeeded, Self.isCommitID(target) else {
-                return (refusal("The upstream commit could not be read. Nothing was pulled or pushed. \(upstream.stderr)"), fetched)
-            }
+        guard Self.isCommitID(target) else {
+            return (refusal("The upstream commit could not be read. Nothing was pulled or pushed. \(upstream?.stderr ?? "")"), fetched)
         }
+        if let problem { return (problem, fetched) }
         let merge = await run(["merge", "--ff-only", "--no-autostash", "--no-overwrite-ignore", target],
                               newer: ["--no-autostash"], timeout: Self.syncTimeout)
         guard merge.succeeded else { return (merge, fetched) }
@@ -474,6 +766,8 @@ public struct RepoService: Sendable {
         switch route.push {
         // Without own commits there was nothing to push.
         case .refuse(let reason): return (head == target ? merge : refusal(reason), fetched)
+        // The same without the right to push: a clone of somebody else's project is only pulled.
+        case .to where head == target && route.pushesOnlyToUpstream: return (merge, fetched)
         case .to(let remote, let refs):
             var source = head
             var byName = route.pushesByName
@@ -488,7 +782,7 @@ public struct RepoService: Sendable {
                     return (refusal("The branch changed before the push. Nothing was pushed. Check the branch, then sync again."), fetched)
                 }
             }
-            return (await runner.run(args: ["push", remote] + refs.map { source + ":" + $0 }, timeout: Self.syncTimeout), fetched)
+            return (await runner.run(args: ["push", "--", remote] + refs.map { source + ":" + $0 }, timeout: Self.syncTimeout), fetched)
         }
     }
 }

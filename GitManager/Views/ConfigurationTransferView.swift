@@ -96,7 +96,7 @@ struct ConfigurationTransferView: View {
             Text("The imported setup has \(sourceCount) \(sourceCount == 1 ? "source" : "sources") and \(groupCount) \(groupCount == 1 ? "group" : "groups"). Its order, nesting and preferences are used too.")
             Text("Import only a setup file you trust. Git Manager checks every folder and connects to every SSH host it names, and Git runs commands that a repository's own configuration names.")
                 .fontWeight(.semibold)
-            Text("The current sources listed below will be replaced. Files on disk are not changed. A copy of the current setup is kept in ~/Library/Application Support/GitManager, so you can import it again.")
+            Text("The current sources listed below will be replaced. Files on disk are not changed. A copy of the current setup is kept in \(model.dataFolder), so you can import it again.")
             if review.needsReconfirmation {
                 ProblemLabel(text: "The current setup changed while you were reviewing it. Nothing was imported. Review the updated list and confirm again.",
                              color: .orange)

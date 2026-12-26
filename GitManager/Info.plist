@@ -10,6 +10,10 @@
 	<string>$(UPDATE_FEED_URL)</string>
 	<key>SUPublicEDKey</key>
 	<string>$(UPDATE_PUBLIC_KEY)</string>
+	<key>SURequireSignedFeed</key>
+	<true/>
+	<key>SUSignedFeedFailureExpirationInterval</key>
+	<integer>0</integer>
 	<key>SUVerifyUpdateBeforeExtraction</key>
 	<true/>
 </dict>

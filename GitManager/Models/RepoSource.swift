@@ -47,7 +47,7 @@ public struct RemoteRepoSource: Codable, Hashable, Sendable, Identifiable {
         let hostParts = host.split(separator: "@", omittingEmptySubsequences: false)
         let allowed = CharacterSet(charactersIn: "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789._-@:[]")
         guard !host.isEmpty, !host.hasPrefix("-"), hostParts.count <= 2,
-              hostParts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("-") }),
+              hostParts.allSatisfy({ !$0.isEmpty && !$0.hasPrefix("-") && !$0.hasPrefix("[-") }),
               host.unicodeScalars.allSatisfy({ allowed.contains($0) }) else {
             throw ValidationError.message("Enter a host name, user@host, or a name from your SSH config, without spaces. The port has its own field.")
         }
@@ -118,6 +118,21 @@ public struct RepoLocation: Hashable, Sendable {
         guard let resolved = realpath(url.path, nil) else { return url.path }
         defer { free(resolved) }
         return String(cString: resolved)
+    }
+
+    /// Like `canonicalLocalPath`, also for a folder that is gone: follows the parents and links that are still there.
+    static func formerLocalPath(_ path: String, maximumLinks: Int = 32) -> String {
+        let path = URL(fileURLWithPath: path).standardizedFileURL.path
+        if let resolved = realpath(path, nil) {
+            defer { free(resolved) }
+            return String(cString: resolved)
+        }
+        let parent = (path as NSString).deletingLastPathComponent
+        guard parent != path, !parent.isEmpty else { return path }
+        let realParent = formerLocalPath(parent, maximumLinks: maximumLinks) as NSString
+        let candidate = realParent.appendingPathComponent((path as NSString).lastPathComponent)
+        guard maximumLinks > 0, let target = try? FileManager.default.destinationOfSymbolicLink(atPath: candidate) else { return candidate }
+        return formerLocalPath(target.hasPrefix("/") ? target : realParent.appendingPathComponent(target), maximumLinks: maximumLinks - 1)
     }
 
     public var id: String {

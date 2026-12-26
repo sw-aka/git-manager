@@ -115,7 +115,16 @@ public enum ConfigurationTransfer {
             }
         }
 
+        /// Says which source is wrong: a setup can have many.
         func source() throws -> RepoSource {
+            do { return try validated() }
+            catch {
+                let name = String(((host.map { $0 + ":" } ?? "") + path).displayText.prefix(500))
+                throw ValidationError.message("The source \(name) cannot be imported. \(error.localizedDescription)")
+            }
+        }
+
+        private func validated() throws -> RepoSource {
             switch kind {
             case "local":
                 guard path.hasPrefix("/"), !path.contains("\0"), host == nil, port == nil else {
@@ -127,7 +136,7 @@ public enum ConfigurationTransfer {
                 try remote.validate()
                 return .remote(remote)
             default:
-                throw ValidationError.message("Unknown source kind: \(kind). Use local or ssh.")
+                throw ValidationError.message("Unknown source kind: \(String(kind.prefix(40)).displayText). Use local or ssh.")
             }
         }
     }

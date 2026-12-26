@@ -5,18 +5,10 @@ import SwiftUI
 /// Actions shared by the detail view, the row menu, the menu bar and the main menu.
 @MainActor
 enum RepositoryActions {
-    static func sync(_ repo: RepoRecord, in model: AppModel, roundStart: Date? = nil) async {
-        await model.sync(repo.id, roundStart: roundStart)
-        guard let result = model.repos.first(where: { $0.id == repo.id }) else { return }
-        let outcome = result.status.error == nil ? "\(repo.location.name) synced" : "Sync failed for \(repo.location.name)"
-        AccessibilityNotification.Announcement(outcome).post()
-    }
+    static func sync(_ repo: RepoRecord, in model: AppModel) async { await sync([repo], in: model) }
 
     static func sync(_ repos: [RepoRecord], in model: AppModel) async {
-        let started = Date()
-        await withTaskGroup(of: Void.self) { group in
-            for repo in repos { group.addTask { await sync(repo, in: model, roundStart: started) } }
-        }
+        if let outcome = await model.sync(repos) { AccessibilityNotification.Announcement(outcome).post() }
     }
 
     static func localURL(_ repo: RepoRecord) -> URL? {
@@ -33,6 +25,16 @@ enum RepositoryActions {
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
     }
+    /// Copies the message at once, and again in full when the list holds only its beginning.
+    static func copyMessage(of commit: Commit, in location: RepoLocation) {
+        copy(commit.subject)
+        let copied = NSPasteboard.general.changeCount
+        Task {
+            guard let whole = await RepoService(location: location).cutOffSubject(of: commit),
+                  NSPasteboard.general.changeCount == copied else { return }
+            copy(whole)
+        }
+    }
 }
 
 struct SyncButton: View {
@@ -41,7 +43,7 @@ struct SyncButton: View {
 
     var body: some View {
         Button(repo.status.syncTitle) { Task { await RepositoryActions.sync(repo, in: model) } }
-            .disabled(model.busy.contains(repo.id) || !repo.status.canSync)
+            .disabled(model.showsProgress(repo.id) || !repo.status.canSync)
     }
 }
 

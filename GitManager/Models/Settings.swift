@@ -45,6 +45,7 @@ public struct StoredState: Codable, Equatable, Sendable {
         }
         sources = try values.decode([RepoSource].self, forKey: .sources)
         settings = (try? values.decodeIfPresent(AppSettings.self, forKey: .settings)) ?? AppSettings()
-        organization = ((try? values.decodeIfPresent(RepoOrganization.self, forKey: .organization)) ?? RepoOrganization()).normalized
+        organization = ((try? values.decodeIfPresent(RepoOrganization.self, forKey: .organization)) ?? RepoOrganization())
+            .normalized.withUsableNames
     }
 }

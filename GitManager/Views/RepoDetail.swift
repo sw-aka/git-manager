@@ -8,7 +8,7 @@ struct RepoDetail: View {
     let editSource: (UUID) -> Void
     @Environment(\.accessibilityReduceMotion) private var reduceMotion
     private var status: RepoStatus { repo.status }
-    private var isBusy: Bool { model.busy.contains(repo.id) }
+    private var isBusy: Bool { model.showsProgress(repo.id) }
     private var isSyncing: Bool { model.syncing.contains(repo.id) }
 
     var body: some View {
@@ -117,7 +117,7 @@ struct RepoDetail: View {
                 .frame(maxWidth: .infinity, maxHeight: .infinity)
         } else {
             List(repo.commits) { commit in
-                CommitRow(commit: commit)
+                CommitRow(commit: commit, location: repo.location)
                     .alignmentGuide(.listRowSeparatorTrailing) { $0[.trailing] }
                     .listRowInsets(EdgeInsets(top: 0, leading: 16, bottom: 0, trailing: 16))
                     .listRowBackground(Color.clear)
@@ -130,6 +130,7 @@ struct RepoDetail: View {
 
 private struct CommitRow: View {
     let commit: Commit
+    let location: RepoLocation
 
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
@@ -155,7 +156,7 @@ private struct CommitRow: View {
             .compactMap { $0 }.joined(separator: ", "))
         .contextMenu {
             Button("Copy Commit Hash") { RepositoryActions.copy(commit.hash) }
-            Button("Copy Message") { RepositoryActions.copy(commit.subject) }
+            Button("Copy Message") { RepositoryActions.copyMessage(of: commit, in: location) }
         }
     }
 }

@@ -50,11 +50,11 @@ private protocol ProcessGitRunner: GitRunner {
 
 extension ProcessGitRunner {
     /// Runs Git; commands that may reach a Git server (a merge does for Git LFS and in partial
-    /// clones) use SSH in batch mode unless the
+    /// clones, diff-tree in those without folder lists) use SSH in batch mode unless the
     /// repository's configuration names its own SSH command.
     fileprivate func execute(args: [String], timeout: TimeInterval) async -> CommandResult {
         var batchSSH = false
-        if let name = args.first, ["fetch", "merge", "push", "ls-remote"].contains(name) {
+        if let name = args.first, ["fetch", "merge", "push", "ls-remote", "diff-tree"].contains(name), args.dropFirst().first != "--get-url" {
             let configured = gitResult(of: await executor.run(
                 command(args: ["config", "--get", "core.sshCommand"], batchSSH: false), timeout: 15))
             // Git exits with 1 when the setting is absent.
@@ -98,7 +98,7 @@ struct SSHGitRunner: ProcessGitRunner {
 
     /// One word for the login shell of the host, whichever that is. Besides the quote, two characters
     /// stay outside the single quotes: fish treats a backslash inside them as an escape, and tcsh a "!"
-    /// as a history reference.
+    /// as a history reference. Fish 3.1 still misreads a backslash, so the app's own Git commands have none.
     static func quote(_ value: String) -> String {
         var quoted = "'"
         for scalar in value.unicodeScalars {
@@ -128,20 +128,23 @@ struct SSHGitRunner: ProcessGitRunner {
         let assignments = NoninteractiveGitEnvironment.assignments + (batchSSH ? [NoninteractiveGitEnvironment.batchSSH] : [])
         // A command run over SSH gets a short PATH; without Homebrew, git-lfs is missing and a merge stops half-way.
         let start = "unset " + NoninteractiveGitEnvironment.redirections.joined(separator: " ") + "; export PATH=\"$PATH:" + ProcessExecutor.toolDirectories.joined(separator: ":")
-            + "\"; printf %s-output: git-manager && exec \"$@\""
+            + "\"; printf %s-output: git-manager && printf %s-output: git-manager >&2 && exec \"$@\""
         return shellCommand((["sh", "-c", start, "sh", "env"] + assignments + ["git"] + args).map(Self.quote))
     }
     /// Drops everything printed before Git started. Without the marker Git never ran, or its output was
     /// cut off: no output is passed on, and neither success nor an exit code that means something when it
-    /// comes from Git.
+    /// comes from Git. On standard error, where a proxy command also writes, text stays unless both markers came.
     func gitResult(of result: CommandResult) -> CommandResult {
         // Compared as bytes: as characters, the marker could merge with what follows it.
-        let output = Data(result.stdout.utf8)
-        if let marker = output.range(of: Data(Self.outputMarker.utf8)) {
-            return CommandResult(stdout: String(decoding: output[marker.upperBound...], as: UTF8.self), stderr: result.stderr,
+        func afterMarker(_ text: String) -> String? {
+            let data = Data(text.utf8)
+            return data.range(of: Data(Self.outputMarker.utf8)).map { String(decoding: data[$0.upperBound...], as: UTF8.self) }
+        }
+        if let output = afterMarker(result.stdout) {
+            return CommandResult(stdout: output, stderr: afterMarker(result.stderr) ?? result.stderr,
                                  exitCode: result.exitCode, timedOut: result.timedOut, truncated: result.truncated)
         }
-        var message = result.stderr
+        var message = result.stderr.replacingOccurrences(of: Self.outputMarker, with: "", options: .literal)
         let silent = message.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
         if !result.timedOut, result.exitCode == 0 || silent {
             // Disabled accounts, for example, explain themselves on standard output.

@@ -101,10 +101,11 @@ struct MainWindow: View {
                 selectionSummary
             } else {
                 ContentUnavailableView {
-                    Label(model.sources.isEmpty ? "Git Manager" : "No repository selected", systemImage: "arrow.triangle.branch")
+                    Label(model.sources.isEmpty ? "Git Manager" : model.repos.isEmpty ? "No repositories" : "No repository selected", systemImage: "arrow.triangle.branch")
                 } description: {
                     Text(model.sources.isEmpty
                          ? "Add a local folder or a remote repository to start watching Git."
+                         : model.repos.isEmpty ? emptyListText
                          : "Select one to see its branch and recent commits.")
                 } actions: {
                     // With repositories in the list, the next step is to select one.
@@ -131,6 +132,8 @@ struct MainWindow: View {
                 .help(model.isRefreshing ? "Refreshing…" : "Fetch and check every repository (⇧⌘R)")
             }
         }
+        .onAppear { window.isOpen = true }
+        .onDisappear { window.isOpen = false }
         .sheet(isPresented: $window.transferringSetup) { ConfigurationTransferView(model: model) }
         .sheet(isPresented: $window.addingRemote) { AddRemoteSheet(model: model) }
         .sheet(item: $window.editingRemote) { AddRemoteSheet(model: model, editing: $0) }
@@ -163,7 +166,9 @@ struct MainWindow: View {
     }
 
     private var emptyListText: String {
-        if model.sources.isEmpty { return "No repositories yet" }
+        if model.sources.isEmpty {
+            return "No repositories yet" + (model.damagedListPath.map { ". An older list that could not be read was kept at \($0)." } ?? "")
+        }
         if model.isRefreshing { return "Looking for repositories…" }
         return "No Git repositories found. Git Manager looks two folder levels down."
     }
@@ -203,7 +208,7 @@ struct MainWindow: View {
                 .help(syncable.isEmpty ? "None of these can be synced now"
                       : "Syncs " + syncable.map(\.location.name).joined(separator: ", "))
                 Button("Refresh", systemImage: "arrow.clockwise") { Task { await model.refreshSelected() } }
-                    .disabled(model.selection.isSubset(of: model.busy))
+                    .disabled(model.selection.allSatisfy(model.showsProgress))
                 RepositoryGroupMenu(model: model, repositoryIDs: model.selection, newGroup: newGroup).fixedSize()
                 Spacer()
                 Menu {
@@ -215,7 +220,7 @@ struct MainWindow: View {
                     .menuIndicator(.hidden).fixedSize().help("More actions")
             }
             if syncable.count < model.selectedRepos.count {
-                Text("Sync leaves out repositories that are up to date, not published yet, or need a decision first.")
+                Text("Sync leaves out repositories that are up to date, not linked to a remote branch, or need a decision first.")
                     .font(.caption).foregroundStyle(Color.quiet).fixedSize(horizontal: false, vertical: true)
             }
             List(model.selectedRepos) { repo in

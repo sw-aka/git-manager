@@ -17,7 +17,7 @@ struct GroupHeaderRow: View {
     @State private var rowHeight: CGFloat = 32
     @FocusState private var addFocused: Bool
 
-    private var title: String { group?.name ?? (model.organization.groups.isEmpty ? "Repositories" : "Ungrouped") }
+    private var title: String { group?.title ?? (model.organization.groups.isEmpty ? "Repositories" : "Ungrouped") }
     private var expanded: Bool { model.isFiltering || (group?.isExpanded ?? model.organization.ungroupedExpanded) }
     private var attentionText: String { attention == 1 ? "1 repository needs attention" : "\(attention) repositories need attention" }
     private var dropPosition: GroupDropPosition? {
@@ -80,13 +80,13 @@ struct GroupHeaderRow: View {
         .onHover { hovered = $0 }
         .onGeometryChange(for: CGFloat.self) { $0.size.height } action: { rowHeight = $0 }
         .onDrop(of: [.plainText], delegate: GroupHeaderDropDelegate(
-            model: model, targetID: group?.id, rowHeight: rowHeight,
+            model: model, targetID: group?.id, isOpen: expanded, rowHeight: rowHeight,
             dragState: dragState
         ))
         .listRowInsets(EdgeInsets(top: 4, leading: 8, bottom: 2, trailing: 0))
         .help(group == nil
               ? "Drop a group here to move it to the top level, or a repository to make it ungrouped."
-              : "Drag groups to the middle to nest them, or to the top or bottom edge to reorder. Drop repositories here to add them.")
+              : "Drag groups to the middle to nest them, or to the top edge, or the bottom edge of a closed group, to reorder. Drop repositories here to add them.")
         .contextMenu {
             if let group {
                 let siblings = model.organization.children(of: group.parentID)
@@ -106,7 +106,8 @@ struct GroupHeaderRow: View {
             }
         }
         .confirmationDialog("Ungroup \(title)?", isPresented: $confirmingUngroup) {
-            Button("Ungroup") { if let group { model.removeGroup(group.id) } }
+            // Destructive, so that Return does not confirm it. Cancel as the default would no longer answer to Escape.
+            Button("Ungroup", role: .destructive) { if let group { model.removeGroup(group.id) } }
             Button("Cancel", role: .cancel) {}
         } message: {
             Text("Its repositories and subgroups move up one level. This cannot be undone.")
@@ -141,7 +142,7 @@ private struct GroupDragSource: ViewModifier {
         if let group {
             content.overlay {
                 SidebarDragSource(payload: .group(group.id), state: dragState,
-                                  preview: SidebarDragPreview(name: group.name, symbol: "folder", colorScheme: colorScheme),
+                                  preview: SidebarDragPreview(name: group.title, symbol: "folder", colorScheme: colorScheme),
                                   click: click)
             }
         } else if let click {
@@ -155,6 +156,7 @@ private struct GroupDragSource: ViewModifier {
 private struct GroupHeaderDropDelegate: DropDelegate {
     let model: AppModel
     let targetID: UUID?
+    let isOpen: Bool
     let rowHeight: CGFloat
     let dragState: SidebarDragState
 
@@ -162,7 +164,8 @@ private struct GroupHeaderDropDelegate: DropDelegate {
         guard targetID != nil, case .group = dragState.payload else { return .inside }
         let edge = min(8, rowHeight / 4)
         if info.location.y < edge { return .before }
-        if info.location.y > rowHeight - edge { return .after }
+        // Below the header of an open group lies its content, not the place after the group.
+        if !isOpen, info.location.y > rowHeight - edge { return .after }
         return .inside
     }
 

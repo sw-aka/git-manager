@@ -5,6 +5,8 @@ import SwiftUI
 /// What the main window shows, so that the main menu can ask for it too.
 @MainActor @Observable
 final class MainWindowState {
+    /// The Repository menu acts on the selection, which nobody sees while the window is closed.
+    var isOpen = false
     var addingRemote = false
     var transferringSetup = false
     var editingGroup: GroupEditorRequest?
@@ -63,12 +65,12 @@ struct MainMenu: Commands {
                 Button(model.selection.count > 1 ? "Refresh Selected" : "Refresh") {
                     Task { if let repo { await model.refresh(repo.id) } else { await model.refreshSelected() } }
                 }
-                .keyboardShortcut("r").disabled(model.selection.isSubset(of: model.busy))
+                .keyboardShortcut("r").disabled(model.selection.allSatisfy(model.showsProgress))
                 Button("Open in \(repo.map { model.preferredEditor(for: $0.id).name } ?? "Editor")") {
                     if let repo { Task { await model.openRepository(repo.id) } }
                 }.keyboardShortcut("o", modifiers: [.command, .option]).disabled(repo == nil)
                 if let repo { RepositoryLocationItems(repo: repo) }
-            }
+            }.disabled(!window.isOpen)
             Divider()
             Button("Refresh All") { Task { await model.refreshAll() } }
                 .keyboardShortcut("r", modifiers: [.command, .shift]).disabled(model.isRefreshing)

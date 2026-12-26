@@ -2,7 +2,9 @@ import Foundation
 
 enum GitParser {
     static let maximumCommits = 20
-    private static let maximumTextLength = 500
+    static let maximumTextLength = 500
+    /// Git cannot store longer branch names. One from a host would stall the window, and must not be cut: Sync uses it.
+    private static let maximumNameBytes = 4096
 
     static func status(_ output: String, truncated: Bool = false) -> RepoStatus {
         var status = RepoStatus()
@@ -50,6 +52,12 @@ enum GitParser {
             default:
                 break
             }
+        }
+        if max(status.branch.utf8.count, status.upstream?.utf8.count ?? 0) > maximumNameBytes {
+            var unusable = RepoStatus()
+            unusable.dirtyCountIsLowerBound = truncated
+            unusable.error = "The name of the branch, or of the remote branch it follows, is too long to be real."
+            return unusable
         }
         status.upstreamGone = status.upstream != nil && !hasAheadBehind && !status.isUnborn
         return status

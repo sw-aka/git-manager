@@ -13,7 +13,7 @@ struct RepoRow: View {
     @Environment(\.backgroundProminence) private var backgroundProminence
     /// Orange disappears on the selection color.
     private var warningColor: Color { backgroundProminence == .increased ? .white : .orange }
-    private var isBusy: Bool { model.busy.contains(repo.id) }
+    private var isBusy: Bool { model.showsProgress(repo.id) }
     private static let bodyXHeight = NSFont.preferredFont(forTextStyle: .body).xHeight
     private static let captionXHeight = NSFont.preferredFont(forTextStyle: .caption1).xHeight
 
@@ -21,9 +21,14 @@ struct RepoRow: View {
         if case .remote(let remote) = repo.location.source { remote.host } else { nil }
     }
 
+    /// Short: a screen reader would read the whole output of Git before the next row.
+    private var errorText: String? {
+        repo.status.error.map { "Repository error: \(GitErrorSummary.brief(for: $0, host: host))" }
+    }
+
     private var accessibilitySummary: String {
         guard repo.status.isLoaded else {
-            return [repo.location.name, host.map { "on \($0)" }, isBusy ? "Updating" : repo.status.error == nil ? "Not checked" : "Check failed", repo.status.error.map { "Repository error: \($0)" }]
+            return [repo.location.name, host.map { "on \($0)" }, isBusy ? "Updating" : repo.status.error == nil ? "Not checked" : "Check failed", errorText]
                 .compactMap { $0 }.joined(separator: ", ")
         }
         var parts = [repo.location.name, "Branch \(repo.status.branch.displayText)",
@@ -35,7 +40,7 @@ struct RepoRow: View {
         if let host { parts.insert("on \(host)", at: 1) }
         if repo.status.isStale { parts.append("Not up to date") }
         if model.showsProgress(repo.id) { parts.append("Updating") }
-        if let error = repo.status.error { parts.append("Repository error: \(error)") }
+        if let errorText { parts.append(errorText) }
         return parts.joined(separator: ", ")
     }
 
@@ -52,7 +57,7 @@ struct RepoRow: View {
                 if model.showsProgress(repo.id) { ProgressView().controlSize(.mini) }
                 if let error = repo.status.error {
                     Image(systemName: "exclamationmark.triangle.fill")
-                        .foregroundStyle(warningColor).help(error).accessibilityLabel("Repository error: \(error)")
+                        .foregroundStyle(warningColor).help(error).accessibilityLabel(errorText ?? "")
                 }
                 if repo.status.dirtyCount > 0 || repo.status.dirtyCountIsLowerBound {
                     HStack(spacing: 3) {

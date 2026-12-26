@@ -5,6 +5,8 @@ public struct RepoGroup: Codable, Equatable, Sendable, Identifiable {
     public var name: String
     public var parentID: UUID?
     public var isExpanded: Bool
+    /// The name for the screen; an imported setup can hold any characters.
+    public var title: String { name.displayText }
 
     public init(id: UUID = UUID(), name: String, parentID: UUID? = nil, isExpanded: Bool = true) {
         self.id = id
@@ -83,6 +85,33 @@ public struct RepoOrganization: Codable, Equatable, Sendable {
                     ungroupedExpanded: ungroupedExpanded)
     }
 
+    /// Only a damaged file has groups without a name or with the same name side by side. The setup exported
+    /// from it could not be imported.
+    var withUsableNames: Self {
+        var result = self
+        for index in groups.indices {
+            let group = result.groups[index]
+            let isBlank = group.name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            let isRepeated = result.groups[..<index].contains {
+                $0.parentID == group.parentID && $0.name.caseInsensitiveCompare(group.name) == .orderedSame
+            }
+            guard isBlank || isRepeated else { continue }
+            let siblings = result.children(of: group.parentID).filter { $0.id != group.id }.map(\.name)
+            result.groups[index].name = Self.unusedName(isBlank ? "Group" : group.name, among: siblings)
+        }
+        return result
+    }
+
+    static func unusedName(_ original: String, among siblings: [String]) -> String {
+        var name = original
+        var suffix = 2
+        while siblings.contains(where: { $0.caseInsensitiveCompare(name) == .orderedSame }) {
+            name = "\(original) (\(suffix))"
+            suffix += 1
+        }
+        return name
+    }
+
     public func children(of parentID: UUID?) -> [RepoGroup] {
         groups.filter { $0.parentID == parentID }
     }
@@ -113,12 +142,13 @@ public struct RepoOrganization: Codable, Equatable, Sendable {
         return result
     }
 
+    /// For the screen.
     public func path(of id: UUID) -> String {
         var names: [String] = []
         var next: UUID? = id
         var visited: Set<UUID> = []
         while let id = next, visited.insert(id).inserted, let group = groups.first(where: { $0.id == id }) {
-            names.append(group.name)
+            names.append(group.title)
             next = group.parentID
         }
         return names.reversed().joined(separator: " / ")

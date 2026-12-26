@@ -10,7 +10,9 @@ struct GitManagerApp: App {
 
     init() {
         // Here and not later: a second copy must stop before it reads or shows anything.
-        _model = State(initialValue: AppWindows.makeModel())
+        let model = AppWindows.makeModel()
+        _model = State(initialValue: model)
+        delegate.model = model
     }
 
     var body: some Scene {
@@ -18,13 +20,6 @@ struct GitManagerApp: App {
         Window("Git Manager", id: "main") {
             MainWindow(model: model, window: window)
                 .frame(minWidth: 960, minHeight: 580)
-                .task { await model.start() }
-                .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-                    Task { await model.refreshLocal() }
-                }
-                .onReceive(NSWorkspace.shared.notificationCenter.publisher(for: NSWorkspace.didWakeNotification)) { _ in
-                    Task { await model.refreshLocal() }
-                }
         }
         .defaultSize(width: 1150, height: 760)
         .commands {

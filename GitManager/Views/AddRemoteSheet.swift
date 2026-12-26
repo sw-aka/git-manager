@@ -11,22 +11,11 @@ struct AddRemoteSheet: View {
     @State private var path: String
     @State private var error: String?
     @State private var pathFocused = false
-    @State private var listings: [ListingKey: [String]] = [:]
+    @State private var listings = RemoteFolderListings()
     @State private var highlighted = 0
     @State private var suggestionsHidden = false
     @State private var choseWithArrows = false
-    @State private var failedListing: ListingKey?
-    /// Not asked again while typing: each try may count as a failed sign-in and lock the user out.
-    @State private var unreachableHosts: Set<ListingKey> = []
     private let lister = RemoteDirectoryLister()
-
-    /// One remote directory listing; suggestions are filtered locally while typing within it.
-    private struct ListingKey: Hashable {
-        let host: String
-        let port: Int?
-        let directory: String
-        var wholeHost: Self { Self(host: host, port: port, directory: "") }
-    }
 
     init(model: AppModel, editing: RemoteRepoSource? = nil) {
         self.model = model
@@ -65,31 +54,32 @@ struct AddRemoteSheet: View {
         .padding(24).frame(width: 480)
         // Only while editing the path, so typing the host does not connect to partial host names.
         .task(id: pathFocused ? listingKey : nil) { await loadListing() }
-        .onChange(of: pathFocused) { if !pathFocused { unreachableHosts = [] } }
+        .onChange(of: pathFocused) { if !pathFocused { listings.retry() } }
         // Switching apps, for example to load a key, does not end editing.
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            unreachableHosts = []
+            listings.retry()
         }
         .onChange(of: path) { highlighted = 0; suggestionsHidden = false; choseWithArrows = false }
     }
 
-    private var listingKey: ListingKey? {
+    /// One remote directory listing; suggestions are filtered locally while typing within it.
+    private var listingKey: RemoteFolderListings.Key? {
         guard let query = RemotePathCompletion.query(for: path) else { return nil }
         let trimmedPort = port.trimmingCharacters(in: .whitespacesAndNewlines)
         guard trimmedPort.isEmpty || Int(trimmedPort) != nil else { return nil }
-        return ListingKey(host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: Int(trimmedPort),
-                          directory: query.directory)
+        return RemoteFolderListings.Key(host: host.trimmingCharacters(in: .whitespacesAndNewlines), port: Int(trimmedPort),
+                                        directory: query.directory)
     }
 
     /// Adding stays possible: the host may only be offline now.
     private var listingNote: String? {
-        guard let key = listingKey, !key.host.isEmpty, listings[key] == nil else { return nil }
-        if key == failedListing || unreachableHosts.contains(key.wholeHost) { return "Could not list folders on \(key.host). Check the host, or add the path anyway." }
+        guard let key = listingKey, !key.host.isEmpty, listings.names[key] == nil else { return nil }
+        if listings.hasFailed(key) { return "Could not list folders on \(key.host). Check the host, or add the path anyway." }
         return pathFocused ? "Looking for folders on \(key.host)…" : nil
     }
 
     private var suggestions: [String] {
-        guard let key = listingKey, let names = listings[key], let query = RemotePathCompletion.query(for: path) else { return [] }
+        guard let key = listingKey, let names = listings.names[key], let query = RemotePathCompletion.query(for: path) else { return [] }
         return Array(RemotePathCompletion.matches(names, prefix: query.prefix).prefix(200))
     }
 
@@ -99,7 +89,7 @@ struct AddRemoteSheet: View {
                 LazyVStack(alignment: .leading, spacing: 0) {
                     ForEach(Array(suggestions.enumerated()), id: \.element) { index, name in
                         Button { accept(name) } label: {
-                            Label(name, systemImage: "folder")
+                            Label(name.displayText, systemImage: "folder")
                                 .frame(maxWidth: .infinity, alignment: .leading)
                                 .padding(.horizontal, 6).padding(.vertical, 3)
                                 .foregroundStyle(index == highlighted ? Color.white : Color.primary)
@@ -140,7 +130,7 @@ struct AddRemoteSheet: View {
     private func moveHighlight(to index: Int, in names: [String]) {
         highlighted = index
         choseWithArrows = true
-        AccessibilityNotification.Announcement(names[index]).post()
+        AccessibilityNotification.Announcement(names[index].displayText).post()
     }
 
     private func accept(_ name: String) {
@@ -149,22 +139,18 @@ struct AddRemoteSheet: View {
     }
 
     private func loadListing() async {
-        guard pathFocused, let key = listingKey, listings[key] == nil else { return }
+        guard pathFocused, let key = listingKey, listings.names[key] == nil else { return }
         // Wait for typing to pause before connecting; a newer key cancels this task.
         try? await Task.sleep(for: .milliseconds(250))
         guard !Task.isCancelled else { return }
-        // Checked after the pause: the failure of an earlier folder may have arrived meanwhile.
-        guard !unreachableHosts.contains(key.wholeHost) else { failedListing = key; return }
-        let listing = await lister.folders(host: key.host, port: key.port, directory: key.directory)
-        // Results are kept per directory, so one that arrives after more typing is still right.
-        switch listing {
-        case .folders(let names): listings[key] = names
-        case .failed: if !Task.isCancelled { failedListing = key }
-        case .unreachable:
-            // Keeps the note visible while the host or port is corrected.
-            if !Task.isCancelled { failedListing = key }
-            if pathFocused { unreachableHosts.insert(key.wholeHost) }
+        while listings.mustWait(for: key) {
+            try? await Task.sleep(for: .milliseconds(100))
+            guard !Task.isCancelled else { return }
         }
+        guard listings.names[key] == nil, listings.begin(key) else { return }
+        // Results are kept per directory, so one that arrives after more typing is still right.
+        let listing = await lister.folders(host: key.host, port: key.port, directory: key.directory)
+        listings.finish(key, with: listing, isCurrent: !Task.isCancelled, isEditing: pathFocused)
     }
 
     private func save() {

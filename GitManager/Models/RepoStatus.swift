@@ -30,7 +30,7 @@ public struct RepoStatus: Equatable, Sendable {
     public var badge: String {
         if !isLoaded { return error == nil ? "not checked" : "check failed" }
         if isDetached { return "no branch" }
-        if upstream == nil { return "not published" }
+        if upstream == nil { return "not linked" }
         if upstreamGone { return "remote branch missing" }
         return "↓\(behind) ↑\(ahead)"
     }

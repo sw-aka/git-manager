@@ -7,6 +7,30 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     // Closing the last window keeps the app in the menu bar; quitting ends everything.
     func applicationShouldTerminateAfterLastWindowClosed(_ sender: NSApplication) -> Bool { false }
 
+    /// Set before the app has finished launching.
+    var model: AppModel?
+
+    // Here and not in the window, which may be closed, or not open at launch.
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSWorkspace.shared.notificationCenter.addObserver(
+            self, selector: #selector(checkLocalRepositories), name: NSWorkspace.didWakeNotification, object: nil)
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(sheetWillOpen), name: NSWindow.willBeginSheetNotification, object: nil)
+        Task { await model?.start() }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) { checkLocalRepositories() }
+
+    @objc private func checkLocalRepositories() { Task { await model?.refreshLocal() } }
+
+    // By default macOS refuses to quit, log out or shut down while a sheet is open. Nothing is lost here but
+    // unsaved text, and a running merge still shows its notice.
+    @objc private func sheetWillOpen(_ notification: Notification) {
+        guard let window = notification.object as? NSWindow else { return }
+        // The sheet is attached right after this notification.
+        Task { for sheet in window.sheets { sheet.preventsApplicationTerminationWhenModal = false } }
+    }
+
     private var isWaitingForMerge = false
 
     // Quitting in the middle of a merge would leave a half-written working tree.
@@ -52,6 +76,8 @@ enum AppWindows {
     static func makeModel() -> AppModel {
         guard !InstanceLock.acquire() else { return AppModel() }
         NSApplication.shared.setActivationPolicy(.regular)
+        // Before this, macOS gives VoiceOver nothing to read or press.
+        NSApplication.shared.finishLaunching()
         NSApplication.shared.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Git Manager is already running"
@@ -64,5 +90,10 @@ enum AppWindows {
     static func openMain(using openWindow: OpenWindowAction) {
         openWindow(id: "main")
         NSApp.activate(ignoringOtherApps: true)
+    }
+
+    /// Only the main window shows the model's message, so it opens when there is one.
+    static func showMessage(of model: AppModel, using openWindow: OpenWindowAction) {
+        if model.message != nil { openMain(using: openWindow) }
     }
 }

@@ -1,4 +1,3 @@
-# Public values of the release signing keys. A release is refused unless it is
-# signed with exactly these. They are created together with the keys.
-SIGNING_CERTIFICATE_SHA256=
-UPDATE_PUBLIC_KEY=
+# Public values of the release signing keys for Git Manager. Safe to commit.
+SIGNING_CERTIFICATE_SHA256=2f992ef6d5834a116242bcf01d3a3effe8f2445b5f1d0ce203695528550fd61b
+UPDATE_PUBLIC_KEY=H2uXNHbBmYjK6WGenV80MjCfvm+jECfRXzDLkd42enk=

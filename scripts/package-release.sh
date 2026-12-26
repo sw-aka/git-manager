@@ -21,6 +21,7 @@ key=$(pinned UPDATE_PUBLIC_KEY)
 [ "$(plist CFBundleIdentifier)" = com.alldeploy.gitmanager ] || fail 'wrong bundle identifier'
 [ "$(plist CFBundleShortVersionString)" = "$version" ] && [ "$(plist CFBundleVersion)" = "$version" ] || fail 'wrong version'
 [ "$(plist SUPublicEDKey)" = "$key" ] || fail 'the app does not contain the pinned update key'
+[ "$(plist SURequireSignedFeed)" = true ] || fail 'the app does not ask for a signed update list'
 
 sh scripts/sign-app.sh "$app"
 
@@ -66,5 +67,7 @@ cat >build/release/appcast.xml <<XML
   </channel>
 </rss>
 XML
+# Installed copies refuse a list without this signature. Nothing may change the file afterwards.
+swift scripts/sign-update.swift --feed "$key" build/release/appcast.xml
 xmllint --noout build/release/appcast.xml
 cat "build/release/$archive.sha256"

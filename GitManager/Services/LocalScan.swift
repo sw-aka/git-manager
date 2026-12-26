@@ -12,6 +12,8 @@ enum LocalScan {
     // A system call on a dead network disk cannot be cancelled, so its thread stays blocked.
     // Remembering it keeps every later scan from blocking one more.
     private static let stuck = Mutex<Set<String>>([])
+    // On a queue of its own: with enough blocked scans the shared one has no thread left for the limit.
+    private static let limits = DispatchQueue(label: "GitManager.LocalScan.limits", qos: .utility)
 
     static func run(_ source: RepoSource, path: String, timeout: TimeInterval = 20,
                     scan: @escaping @Sendable (String) throws -> ScanResult = { try Scanner().scan(in: $0) }) async -> Outcome {
@@ -29,7 +31,7 @@ enum LocalScan {
                 // Answering and changing the set under one lock keeps a late scan and its timeout apart.
                 stuck.withLock { if !answered.give(outcome) { $0.remove(path) } }
             }
-            DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout) {
+            limits.asyncAfter(deadline: .now() + timeout) {
                 stuck.withLock { if answered.give(.noAnswer) { $0.insert(path) } }
             }
         }

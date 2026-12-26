@@ -26,6 +26,8 @@ jobs:
     timeout-minutes: 45
     env:
       VERSION: ${{ inputs.version }}
+      # The Xcode that Git Manager is developed and tested with.
+      DEVELOPER_DIR: /Applications/Xcode_27.app/Contents/Developer
     steps:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
@@ -48,7 +50,8 @@ jobs:
 
   sign:
     needs: build
-    runs-on: xcode-27
+    # Not xcode-27: unlocking a new keychain can fail there (actions/runner-images issue 14837).
+    runs-on: macos-26
     timeout-minutes: 20
     # Holds the signing secrets. Allow only the main branch to use it.
     environment: release
